@@ -23,8 +23,12 @@ export type Payment = { cash?: number; card?: number };
 
 export type Fault = 'noPaper' | 'dropAfterCommit' | 'delay';
 
-/** Nazwy scenariuszy, których protokół (albo emulator) nie ma — z numerem strony PDF. */
-export type Unsupported = Partial<Record<'discount' | 'card' | 'zeroDailyRepeat', string>>;
+/**
+ * Nazwy scenariuszy, których protokół (albo emulator) nie ma — z numerem strony PDF albo
+ * miejscem w dokumencie `.json`. `openTransaction`: protokół dokumentowy (paragon w całości,
+ * bez otwartej transakcji w drukarce) — odmowa pozycji, anulowanie po pozycji, stan „w transakcji”.
+ */
+export type Unsupported = Partial<Record<'discount' | 'card' | 'zeroDailyRepeat' | 'openTransaction', string>>;
 
 /** Kody odmów protokołu dla scenariusza S6 i powtórzonego raportu zerowego (S3). */
 export type Codes = {

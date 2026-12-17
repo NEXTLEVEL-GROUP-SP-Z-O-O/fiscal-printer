@@ -1,0 +1,990 @@
+// Stan i rozkazy emulowanej drukarki Novitus w protokole NoviAPI 1.0.4 (REST/JSON).
+// Źródło: specs/noviapi.json — w komentarzach nazwa ścieżki, schematu albo przykładu
+// („info.description” to opis ogólny dokumentu). Gdzie dokument milczy albo sam sobie
+// przeczy, decyzja emulatora stoi w komentarzu „wybór” i jest wypisana w docs/noviapi.md.
+//
+// Kody błędów WYKONANIA rozkazu (`request.error.code`) dokument podaje tylko w jednym
+// przykładzie: 1521 „Długość ID transakcji niepoprawna” (przykład `error`). Ten sam numer
+// i ten sam tekst ma tabela błędów protokołu klasycznego Novitus (novitus-113-online.pdf,
+// s. 297–300). wybór: emulator bierze numery błędów wykonania z tej tabeli.
+import { createHmac, randomBytes } from 'node:crypto';
+import { Journal, type JournalEntry } from '../core/journal.ts';
+import { BANNER, DIVIDER, Tape, center, fmtDate, fmtDateTime, lr, money, pad2, type TapeDoc } from '../core/tape.ts';
+import {
+	EXEMPT,
+	INACTIVE,
+	LETTERS,
+	SLOTS,
+	addTotals,
+	defaultVat,
+	emptyTotals,
+	parseVatInputs,
+	rateText,
+	receiptCounters,
+	saleLabel,
+	salesBlock,
+	taxOf,
+	vatLabel,
+	type Totals
+} from '../core/vat.ts';
+import { pickTyped, type Control, type Device, type DeviceView } from '../core/web.ts';
+import { sequence, splitCommand, verifyChecksum } from '../thermal/protocol.ts';
+import type { HttpRequest } from './http.ts';
+import { validate } from './schema.ts';
+import { REQUEST_SCHEMAS, type Kind } from './schemas.ts';
+
+export type RecordStatus = 'STORED' | 'QUEUED' | 'PENDING' | 'DONE' | 'ERROR' | 'UNKNOWN';
+
+export type Faults = {
+	noPaper: boolean;
+	/** wybór: dokument nie mówi, co robi rozkaz bez papieru — emulator ma oba warianty. */
+	noPaperMode: 'error' | 'wait';
+	printDelaySeconds: number;
+	responseDelaySeconds: number;
+	dropAfterPost: boolean;
+	dropAfterPut: boolean;
+	error500: 'off' | 'post' | 'put' | 'get';
+	noSpace: boolean;
+	offline: boolean;
+};
+
+export const NO_FAULTS: Faults = {
+	noPaper: false,
+	noPaperMode: 'error',
+	printDelaySeconds: 0,
+	responseDelaySeconds: 0,
+	dropAfterPost: false,
+	dropAfterPut: false,
+	error500: 'off',
+	noSpace: false,
+	offline: false
+};
+
+/** Odpowiedź dla gniazda: HTTP, zerwanie bez odpowiedzi albo cisza. */
+export type Reply = { status: number; json?: unknown } | { drop: true } | { silent: true };
+
+type ErrorBody = { code: number; description: string };
+type Rec = {
+	id: string;
+	kind: Kind;
+	status: RecordStatus;
+	body: any;
+	/** Liczba raportów dobowych w chwili zapisu — do kasowania starych rozkazów. */
+	reportsBefore: number;
+	lastSent: RecordStatus | null;
+	jpkid?: number;
+	response?: unknown;
+	error?: ErrorBody;
+};
+
+class Fail extends Error {
+	constructor(
+		public code: number,
+		public text: string = DEVICE_ERRORS[code] ?? 'Błąd'
+	) {
+		super(`${code} ${text}`);
+	}
+}
+
+/** Teksty błędów wykonania z tabeli protokołu klasycznego (s. 297–300) i opisu `#r` (s. 134). */
+const DEVICE_ERRORS: Record<number, string> = {
+	2: 'Nieprawidłowy bajt kontrolny',
+	4: 'Nieprawidłowy parametr',
+	7: 'Nieprawidłowa data',
+	16: 'Nieprawidłowa nazwa towaru',
+	17: 'Nieprawidłowa ilość',
+	18: 'Nieprawidłowa stawka PTU towaru',
+	19: 'Nieprawidłowa cena towaru',
+	20: 'Nieprawidłowa wartość towaru',
+	26: 'Nieprawidłowa wartość płatności',
+	27: 'Nieprawidłowa wartość całkowita',
+	36: 'Już istnieje zapis o tej dacie (gdy totalizery są zerowe)',
+	1004: 'Nieprawidłowy rabat',
+	1005: 'Nieprawidłowe dane',
+	1037: 'Brak papieru'
+};
+export const E = { CHECKSUM: 2, PARAM: 4, DATE: 7, NAME: 16, QUANTITY: 17, VAT: 18, PRICE: 19, VALUE: 20, PAYMENT: 26, TOTAL: 27, ZERO_DAILY: 36, DISCOUNT: 1004, DATA: 1005, NO_PAPER: 1037 } as const;
+/** wybór: kod 0 = „emulator tego nie umie” (prawdziwa drukarka zrobiłaby to albo odmówiła własnym kodem). */
+const NOT_EMULATED = 0;
+
+/** Kody `exception.code` z przykładów noviapi.json (components/examples). */
+const X = {
+	notFound: { code: 1, description: 'Not found' }, // przykład not_found
+	tooMany: 2, // przykład too_many_token_requests
+	// wybór: kod 4 dokument podaje tylko dla „Token incorrect”; „Token expired” i „Token not
+	// found” emulator odsyła z tym samym kodem — sterownik rozróżnia je wyłącznie po HTTP 401.
+	token: 4,
+	multipleAccess: { code: 6, description: 'Multiple access denied. Token has been deleted, download a new one.' },
+	parse: 7,
+	validation: 8,
+	deletion: { code: 9, description: 'Deletion not allowed.' },
+	storedInQueue: { code: 10, description: 'Stored requests in queue' },
+	waitingDaily: { code: 11, description: 'Waiting for execute daily report' },
+	internal: { code: 13, description: 'Internal server error' },
+	noSpace: { code: 14, description: 'No space in protected memory' }
+} as const;
+
+// GET /api/v1/token i info.description „Ograniczenia”: domyślnie 20 minut, 10 pobrań na godzinę.
+const TOKEN_MINUTES = 20;
+const TOKEN_LIMIT = 10;
+const TOKEN_WINDOW_MS = 3600 * 1000;
+/** wybór: dokument nie podaje górnej granicy parametru `timeout` (GET …/{id}). */
+const MAX_POLL_MS = 30_000;
+const UNIQUE = 'EMU0000000001'; // fiscal_memory_obj.unique_number: 13 znaków
+const DEVICE_NAME = 'EMULATOR NOVIAPI';
+const VERSION = '1.0.4'; // wersja dokumentu, na którym oparto emulację
+const PAYMENT_LABELS: Record<string, string> = {
+	cash: 'GOTÓWKA',
+	card: 'KARTA',
+	cheque: 'CZEK',
+	coupon: 'BON',
+	other: 'INNA',
+	credit: 'KREDYT',
+	account: 'KONTO KLIENTA',
+	transfer: 'PRZELEW',
+	mobile: 'MOBILNA',
+	voucher: 'VOUCHER'
+};
+const ACTIVE: RecordStatus[] = ['STORED', 'QUEUED', 'PENDING'];
+const PRINTING: Kind[] = ['receipt', 'daily_report', 'direct_io'];
+
+const sumOf = (xs: number[]) => xs.reduce((s, x) => s + x, 0);
+const isoSeconds = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+const b64url = (data: string | Buffer) => Buffer.from(data).toString('base64url');
+/** Kwota „złote z kropką” (wzorzec AMOUNT) → grosze; `null`, gdy nie ma ani jednej cyfry. */
+export function amount(text: unknown): number | null {
+	const m = typeof text === 'string' ? /^(\d{0,9})(?:\.(\d{0,2}))?$/.exec(text) : null;
+	if (!m || (m[1] + (m[2] ?? '')).length === 0) return null;
+	return Number(m[1] || '0') * 100 + Number((m[2] ?? '').padEnd(2, '0'));
+}
+/** Grosze → `12.34` (format kwot z przykładów, np. `"1.00"`). */
+export const zloty = (minor: number) => `${Math.trunc(minor / 100)}.${pad2(minor % 100)}`;
+type Quantity = { digits: bigint; scale: number; text: string };
+function quantity(text: string): Quantity | null {
+	const m = /^(\d{0,9})(?:\.(\d{0,6}))?$/.exec(text);
+	if (!m || (m[1] + (m[2] ?? '')).length === 0) return null;
+	const [whole, frac] = [m[1] || '0', m[2] ?? ''];
+	return { digits: BigInt(whole + frac), scale: frac.length, text: frac ? `${whole},${frac}` : whole };
+}
+/**
+ * cena × ilość do grosza. article.value: „Metoda zaokrąglania wartości towaru opisana jest
+ * w protokole komunikacyjnym Novitus” — tam (s. 93) „zaokrągla do dwóch miejsc”; wybór
+ * (jak src/thermal): połówka w górę.
+ */
+const lineValue = (price: number, q: Quantity) => {
+	const scale = 10n ** BigInt(q.scale);
+	return Number((BigInt(price) * q.digits * 2n + scale) / (2n * scale));
+};
+const percentOf = (base: number, hundredths: number) => Math.floor((base * hundredths * 2 + 10000) / 20000);
+/** Nazwa fiskalna (article_obj.name): bez wielkości liter, spacji i znaków specjalnych. */
+const fiscalName = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+
+type Line = { name: string; qty: Quantity; unit: string; slot: number; price: number; gross: number; discount: number; discountName: string; value: number; extra: string[] };
+type DailyEntry = { no: number; date: string; at: string; totals: Totals };
+
+export class Printer implements Device {
+	readonly id = 'noviapi';
+	readonly title = 'Novitus NoviAPI';
+	faults: Faults = { ...NO_FAULTS };
+	vat: number[] = [];
+	totals: Totals = emptyTotals();
+	dailyReports: DailyEntry[] = [];
+	receiptNo = 0;
+	printNo = 0;
+	/** Numer JPKID ostatniego dokumentu (protected_memory_obj.last_jpkid). */
+	jpkid = 0;
+	startedAt = '';
+	sleep: (ms: number) => Promise<void> = (ms) => Bun.sleep(ms);
+	private db = new Map<string, Rec>();
+	private token: { value: string; exp: number } | null = null;
+	private tokenGets: number[] = [];
+	private secret = randomBytes(32);
+	private config = new Map<number, string>();
+	private products = new Map<string, { rate: number; lowered: boolean }>();
+	private journal_: Journal;
+	private tape_ = new Tape();
+	private running = false;
+	private waiters: (() => void)[] = [];
+
+	constructor(
+		readonly now: () => Date = () => new Date(),
+		public info: { host: string; port: number } = { host: '127.0.0.1', port: 0 }
+	) {
+		this.journal_ = new Journal(now);
+		this.reset();
+	}
+
+	get journal(): JournalEntry[] {
+		return this.journal_.entries;
+	}
+
+	get tape(): TapeDoc[] {
+		return this.tape_.docs;
+	}
+
+	log(conn: number, kind: JournalEntry['kind'], text: string) {
+		this.journal_.log(conn, kind, text);
+	}
+
+	/** Stan „nowej” drukarki: czyści bazę rozkazów, token, liczniki i taśmę; awarie zostają. */
+	reset() {
+		this.vat = defaultVat();
+		this.totals = emptyTotals();
+		this.dailyReports = [];
+		this.receiptNo = 0;
+		this.printNo = 0;
+		this.jpkid = 0;
+		this.db.clear();
+		this.token = null;
+		this.tokenGets = [];
+		this.config.clear();
+		this.products.clear();
+		this.tape_.clear();
+		this.startedAt = fmtDateTime(this.now());
+		this.changed();
+		this.log(0, 'info', 'Stan drukarki zresetowany.');
+	}
+
+	/**
+	 * Restart (zasilanie). GET /api/v1/token: „Przy uruchamianiu serwera NoviApi token
+	 * ustawiany jest jako pusty”. wybór: baza rozkazów zostaje (tag „Wykonywanie rozkazów”:
+	 * żądanie „zapisane do bazy”; kasują ją tylko fiskalizacja i zerowanie RAM), a rozkaz
+	 * przerwany w trakcie wykonania dostaje UNKNOWN i niczego nie drukuje.
+	 */
+	restart() {
+		this.token = null;
+		for (const r of this.db.values()) if (r.status === 'PENDING') r.status = 'UNKNOWN';
+		this.changed();
+		this.log(0, 'info', 'Restart drukarki: token skasowany, przerwany rozkaz → UNKNOWN.');
+		void this.pump();
+	}
+
+	setVat(inputs: string[]) {
+		this.vat = parseVatInputs(inputs);
+		this.log(0, 'info', `Stawki zmienione: ${this.vat.map((v, i) => `${LETTERS[i]}=${vatLabel(v)}`).join(' ')}`);
+	}
+
+	setFaults(input: Partial<Faults>) {
+		const next = { ...this.faults, ...input };
+		if (!['error', 'wait'].includes(next.noPaperMode)) throw new Error('Brak papieru: error albo wait.');
+		if (!['off', 'post', 'put', 'get'].includes(next.error500)) throw new Error('Błąd 500: off, post, put albo get.');
+		for (const key of ['printDelaySeconds', 'responseDelaySeconds'] as const) {
+			if (!(next[key] >= 0 && next[key] <= 120)) throw new Error('Opóźnienie: 0–120 s.');
+		}
+		this.faults = {
+			noPaper: !!next.noPaper,
+			noPaperMode: next.noPaperMode,
+			printDelaySeconds: next.printDelaySeconds,
+			responseDelaySeconds: next.responseDelaySeconds,
+			dropAfterPost: !!next.dropAfterPost,
+			dropAfterPut: !!next.dropAfterPut,
+			error500: next.error500,
+			noSpace: !!next.noSpace,
+			offline: !!next.offline
+		};
+		this.log(0, 'info', `Awarie: ${JSON.stringify(this.faults)}`);
+		this.changed();
+	}
+
+	applySettings(body: Record<string, unknown>) {
+		const typed = pickTyped<Faults & { restart: boolean; expireToken: boolean }>(body, {
+			noPaper: 'boolean',
+			noPaperMode: 'string',
+			printDelaySeconds: 'number',
+			responseDelaySeconds: 'number',
+			dropAfterPost: 'boolean',
+			dropAfterPut: 'boolean',
+			error500: 'string',
+			noSpace: 'boolean',
+			offline: 'boolean',
+			restart: 'boolean',
+			expireToken: 'boolean'
+		});
+		const { restart, expireToken, ...faults } = typed;
+		this.setFaults(faults);
+		if (expireToken && this.token) {
+			this.token.exp = this.now().getTime() - 1000;
+			this.log(0, 'info', 'Token unieważniony (termin minął).');
+		}
+		if (restart) this.restart();
+	}
+
+	press(key: string) {
+		throw new Error(`NoviAPI nie ma klawiatury w emulacji (${key}).`);
+	}
+
+	view(): DeviceView {
+		const count = (s: RecordStatus) => [...this.db.values()].filter((r) => r.status === s).length;
+		const token = this.token ? (this.token.exp > this.now().getTime() ? `ważny do ${isoSeconds(this.token.exp)}` : 'po terminie') : 'brak';
+		return {
+			id: this.id,
+			title: this.title,
+			endpoint: `${this.info.host}:${this.info.port} (HTTP)`,
+			startedAt: this.startedAt,
+			counters:
+				`Paragony: ${this.receiptNo} · wydruki: ${this.printNo} · ostatni JPKID: ${this.jpkid} · raporty dobowe: ${this.dailyReports.length}` +
+				` · kolejka STORED ${count('STORED')} / QUEUED ${count('QUEUED')} / PENDING ${count('PENDING')} · token: ${token}`,
+			vat: this.vat.map(vatLabel),
+			controls: NOVIAPI_CONTROLS,
+			values: { ...this.faults, restart: false, expireToken: false },
+			faultDefaults: { ...NO_FAULTS, restart: false, expireToken: false },
+			resetHint:
+				'Reset = nowa drukarka: czyści bazę rozkazów NoviAPI, token, liczniki, raporty i taśmę; stawki A 23 / B 8 / C 5 / D 0 / G zw. Restart (zasilanie) jest w awariach: kasuje tylko token, baza rozkazów zostaje.',
+			keys: [],
+			prompt: null,
+			tape: [...this.tape].reverse(),
+			journal: [...this.journal].reverse()
+		};
+	}
+
+	// ─── HTTP ───────────────────────────────────────────────────────────────
+
+	/** Jedno żądanie HTTP → odpowiedź. Opóźnienie odpowiedzi działa na każde żądanie. */
+	async handle(req: HttpRequest, conn: number): Promise<Reply> {
+		const text = new TextDecoder().decode(req.body);
+		this.log(conn, 'rx', `${req.method} ${req.path}${req.query.size ? `?${req.query}` : ''}${text ? ` ${text.slice(0, 400)}` : ''}`);
+		if (this.faults.offline) {
+			this.log(conn, 'info', 'Awaria „nie odpowiada”: cisza.');
+			return { silent: true };
+		}
+		const reply = await this.route(req, text, conn);
+		if (this.faults.responseDelaySeconds) await this.sleep(this.faults.responseDelaySeconds * 1000);
+		if ('status' in reply) this.log(conn, 'tx', `${reply.status}${reply.json === undefined ? '' : ` ${JSON.stringify(reply.json).slice(0, 400)}`}`);
+		return reply;
+	}
+
+	private async route(req: HttpRequest, text: string, conn: number): Promise<Reply> {
+		const parts = req.path.split('/').filter(Boolean);
+		if (parts[0] !== 'api' || parts[1] !== 'v1') return this.notFound(conn, req);
+		const [name, id] = parts.slice(2);
+		const m = req.method;
+		// GET /api/v1: „Jeśli komunikacja jest poprawna to w odpowiedzi drukarka zwróci status 200 OK”.
+		// wybór: puste ciało — dokument go nie opisuje.
+		if (name === undefined && m === 'GET') return { status: 200 };
+		if (name === 'token' && id === undefined && m === 'GET') return this.newToken(conn);
+		if (name === 'token' && id === undefined && m === 'PATCH') return this.refreshToken(req, conn);
+		if (name === 'queue' && id === undefined && (m === 'GET' || m === 'DELETE')) {
+			const denied = this.authorize(req, conn);
+			if (denied) return denied;
+			if (m === 'GET') return { status: 200, json: { requests_in_queue: [...this.db.values()].filter((r) => ACTIVE.includes(r.status)).length } };
+			// DELETE /api/v1/queue: „Poprawnie usunięto niepotwierdzone żądania z kolejki”.
+			for (const r of [...this.db.values()]) if (r.status === 'STORED') this.db.delete(r.id);
+			this.changed();
+			return { status: 200, json: { status: 'DELETED' } };
+		}
+		if (!(name in REQUEST_SCHEMAS) || parts.length > 4) return this.notFound(conn, req);
+		const kind = name as Kind;
+		if (id === undefined) return m === 'POST' ? this.post(kind, req, text, conn) : this.notFound(conn, req);
+		if (m === 'PUT') return this.put(kind, id, req, conn);
+		if (m === 'GET') return this.get(kind, id, req, conn);
+		if (m === 'DELETE') return this.remove(kind, id, req, conn);
+		return this.notFound(conn, req);
+	}
+
+	/**
+	 * wybór: dokument nie mówi, co odsyła nieznana ścieżka. Emulator: 404 z treścią jak
+	 * przy nieznanym identyfikatorze. Nieemulowane endpointy (invoice, nf_printout, eft,
+	 * graphic, lock) też tu trafiają — sterownik ich nie używa.
+	 */
+	private notFound(conn: number, req: HttpRequest): Reply {
+		this.log(conn, 'info', `Nieznana albo nieemulowana ścieżka: ${req.method} ${req.path}.`);
+		return { status: 404, json: { exception: X.notFound } };
+	}
+
+	// ─── Token (GET/PATCH /api/v1/token, components.securitySchemes.bearerAuth) ──
+
+	private issue(conn: number) {
+		const exp = this.now().getTime() + TOKEN_MINUTES * 60_000;
+		const jti = randomBytes(16).toString('hex');
+		// bearerAuth: nagłówek typ JWT / alg HS256; ładunek iss (numer unikatowy), sub NoviApi, exp (UTC), jti.
+		const head = `${b64url(JSON.stringify({ typ: 'JWT', alg: 'HS256' }))}.${b64url(JSON.stringify({ iss: UNIQUE, sub: 'NoviApi', exp: isoSeconds(exp), jti }))}`;
+		const value = `${head}.${createHmac('sha256', this.secret).update(head).digest('base64url')}`;
+		this.token = { value, exp };
+		this.log(conn, 'info', `Nowy token (jti ${jti}), ważny do ${isoSeconds(exp)}.`);
+		// schemat token-2: token, expiration_date ('yyyy-MM-ddThh:mm:ssZ').
+		return { status: 200, json: { expiration_date: isoSeconds(exp), token: value } };
+	}
+
+	private newToken(conn: number): Reply {
+		const now = this.now().getTime();
+		this.tokenGets = this.tokenGets.filter((t) => t > now - TOKEN_WINDOW_MS);
+		if (this.tokenGets.length >= TOKEN_LIMIT) {
+			// „Próba pobrania większej ilości tokenów w danym czasie skutkuje skasowaniem aktualnego tokena.”
+			this.token = null;
+			this.log(conn, 'info', 'Za dużo pobrań tokena: 429, aktualny token skasowany.');
+			// wybór: allowed_refresh_date = chwila, w której najstarsze pobranie wypada z okna.
+			return { status: 429, json: { exception: { allowed_refresh_date: isoSeconds(this.tokenGets[0] + TOKEN_WINDOW_MS), code: X.tooMany, description: 'Too many token requests' } } };
+		}
+		this.tokenGets.push(now);
+		return this.issue(conn);
+	}
+
+	/**
+	 * PATCH /api/v1/token: w nagłówku „ostatnio wygenerowany token (może być po upływie
+	 * terminu ważności)”, ciało wymagane, „może być puste”; nie liczy się do limitu pobrań.
+	 */
+	private refreshToken(req: HttpRequest, conn: number): Reply {
+		if (!req.hasLength) {
+			// wybór: dokument nie mówi, co się dzieje bez ciała; emulator odsyła 400 jak błąd JSON.
+			this.log(conn, 'info', 'PATCH /token bez ciała (brak Content-Length) — dokument wymaga ciała.');
+			return { status: 400, json: { exception: { code: X.parse, description: 'JSON Parse Error' } } };
+		}
+		const given = bearer(req);
+		if (!this.token) return tokenError('Token not found');
+		if (given !== this.token.value) return tokenError('Token incorrect');
+		return this.issue(conn);
+	}
+
+	/** null = przepuszczony; inaczej 401 (schemat `token`). */
+	private authorize(req: HttpRequest, conn: number): Reply | null {
+		const given = bearer(req);
+		let reason: string | null = null;
+		if (!this.token) reason = 'Token not found';
+		else if (given !== this.token.value) reason = 'Token incorrect';
+		else if (this.now().getTime() >= this.token.exp) reason = 'Token expired';
+		if (!reason) return null;
+		this.log(conn, 'info', `401 ${reason}.`);
+		return tokenError(reason);
+	}
+
+	// ─── Rozkazy: POST → STORED, PUT → potwierdzenie, GET → status, DELETE ──
+
+	private active(): Rec[] {
+		return [...this.db.values()].filter((r) => ACTIVE.includes(r.status));
+	}
+
+	/** 409 (components.responses.409): raport dobowy potwierdzony i czeka na wykonanie. */
+	private waitingDaily(except?: string): Reply | null {
+		const daily = this.active().find((r) => r.kind === 'daily_report' && r.status !== 'STORED' && r.id !== except);
+		return daily ? { status: 409, json: { daily_report_id: daily.id, exception: X.waitingDaily } } : null;
+	}
+
+	private post(kind: Kind, req: HttpRequest, text: string, conn: number): Reply {
+		const denied = this.authorize(req, conn);
+		if (denied) return denied;
+		if (this.faults.error500 === 'post') return { status: 500, json: { exception: X.internal } };
+		if (this.faults.noSpace) return { status: 507, json: { exception: X.noSpace } };
+		let body: unknown;
+		try {
+			body = JSON.parse(text);
+		} catch (e) {
+			// schemat `parse`: parse_error niesie kod i opis biblioteki JSON drukarki — emulator
+			// podaje tylko opis swojego parsera (wybór).
+			return { status: 400, json: { exception: { code: X.parse, description: 'JSON Parse Error', parse_error: { description: (e as Error).message } } } };
+		}
+		const errors = validate(REQUEST_SCHEMAS[kind], body);
+		if (errors.length) return { status: 400, json: { exception: { code: X.validation, description: 'JSON Validation Error', errors } } };
+		if (kind === 'daily_report') {
+			// POST /api/v1/daily_report 409: „W kolejce są rozkazy, które muszą zostać wykonane
+			// przed wykonaniem raportu.” wybór: liczą się STORED, QUEUED i PENDING.
+			if (this.active().length) return { status: 409, json: { exception: X.storedInQueue } };
+		} else {
+			const busy = this.waitingDaily();
+			if (busy) return busy;
+		}
+		const id = randomBytes(16).toString('hex'); // created.request.id: 32 znaki
+		this.db.set(id, { id, kind, status: 'STORED', body, reportsBefore: this.dailyReports.length, lastSent: null });
+		this.changed();
+		if (this.faults.dropAfterPost) {
+			this.log(conn, 'info', `Awaria: zerwanie po POST (rozkaz ${id} zapisany jako STORED).`);
+			return { drop: true };
+		}
+		return { status: 201, json: { request: { id, status: 'STORED' } } };
+	}
+
+	private find(kind: Kind, id: string): Rec | null {
+		const r = this.db.get(id);
+		return r && r.kind === kind ? r : null;
+	}
+
+	private put(kind: Kind, id: string, req: HttpRequest, conn: number): Reply {
+		const denied = this.authorize(req, conn);
+		if (denied) return denied;
+		const rec = this.find(kind, id);
+		if (!rec) return { status: 404, json: { exception: X.notFound } };
+		const busy = this.waitingDaily(id);
+		if (busy) return busy;
+		if (rec.status === 'STORED') {
+			// 403: „jednocześnie dla konkretnego serwera może być potwierdzony wyłącznie jeden
+			// rozkaz”; schemat multiple_access_denied: „Token jest kasowany”.
+			if (this.active().some((r) => r.status !== 'STORED')) {
+				this.token = null;
+				this.log(conn, 'info', '403 wielodostęp: inny rozkaz potwierdzony i niewykonany — token skasowany.');
+				return { status: 403, json: { exception: X.multipleAccess } };
+			}
+			rec.status = 'QUEUED';
+			this.changed();
+			void this.pump();
+		} else {
+			// wybór: dokument nie mówi, co daje ponowne potwierdzenie — emulator nic nie robi.
+			this.log(conn, 'info', `PUT ${id} w stanie ${rec.status} — bez skutku.`);
+		}
+		if (this.faults.error500 === 'put') {
+			this.log(conn, 'info', 'Awaria: 500 po PUT (rozkaz potwierdzony mimo błędu).');
+			return { status: 500, json: { exception: X.internal } };
+		}
+		if (this.faults.dropAfterPut) {
+			this.log(conn, 'info', `Awaria: zerwanie po PUT (rozkaz ${id} potwierdzony).`);
+			return { drop: true };
+		}
+		return { status: 200, json: { request: { id, status: 'CONFIRMED' } } };
+	}
+
+	private async get(kind: Kind, id: string, req: HttpRequest, conn: number): Promise<Reply> {
+		const denied = this.authorize(req, conn);
+		if (denied) return denied;
+		let rec = this.find(kind, id);
+		if (!rec) return { status: 404, json: { exception: X.notFound } };
+		if (this.faults.error500 === 'get') return { status: 500, json: { exception: X.internal } };
+		// GET …/{id}?timeout=ms: serwer czeka, aż status różni się od ostatnio odesłanego.
+		const timeout = Number(req.query.get('timeout') ?? 0);
+		if (Number.isInteger(timeout) && timeout > 0) {
+			const end = Date.now() + Math.min(timeout, MAX_POLL_MS);
+			while (rec.status === rec.lastSent && Date.now() < end) await this.waitChange(end - Date.now());
+			rec = this.find(kind, id);
+			if (!rec) return { status: 404, json: { exception: X.notFound } };
+		}
+		rec.lastSent = rec.status;
+		return { status: 200, json: this.statusBody(rec) };
+	}
+
+	private remove(kind: Kind, id: string, req: HttpRequest, conn: number): Reply {
+		const denied = this.authorize(req, conn);
+		if (denied) return denied;
+		const rec = this.find(kind, id);
+		if (!rec) return { status: 404, json: { exception: X.notFound } };
+		// DELETE …/{id}: „wyłącznie w sytuacji gdy rozkaz … status to STORED lub QUEUED”.
+		if (rec.status !== 'STORED' && rec.status !== 'QUEUED') return { status: 400, json: { exception: X.deletion } };
+		this.db.delete(id);
+		this.changed();
+		this.log(conn, 'info', `Rozkaz ${id} usunięty (był ${rec.status}).`);
+		return { status: 200, json: { request: { status: 'DELETED' } } };
+	}
+
+	/** Treść GET …/{id}; kształt `request` różni się między endpointami (schematy get-2…get-8). */
+	private statusBody(r: Rec) {
+		const device = this.faults.noPaper ? { status: 'ERROR', error: { code: E.NO_PAPER, description: DEVICE_ERRORS[E.NO_PAPER] } } : { status: 'OK' };
+		const request: Record<string, unknown> = { status: r.status };
+		// definitions-request_obj (raport dobowy) nie ma pola `id`; pozostałe je mają.
+		if (r.kind !== 'daily_report') request.id = r.id;
+		if (r.jpkid !== undefined && (r.kind === 'receipt' || r.kind === 'daily_report')) request.jpkid = r.jpkid;
+		if (r.response !== undefined) request.response = r.response;
+		// get_definitions-request_obj-4 (status) nie ma pola `error`.
+		if (r.error && r.kind !== 'status') request.error = r.error;
+		return { device, request };
+	}
+
+	// ─── Wykonanie ───────────────────────────────────────────────────────────
+
+	private changed() {
+		const w = this.waiters;
+		this.waiters = [];
+		for (const wake of w) wake();
+	}
+
+	private waitChange(ms: number): Promise<void> {
+		return new Promise((resolve) => {
+			const timer = setTimeout(resolve, Math.max(0, ms));
+			this.waiters.push(() => {
+				clearTimeout(timer);
+				resolve();
+			});
+		});
+	}
+
+	/**
+	 * Wykonuje potwierdzone rozkazy po kolei (FIFO). Bez opóźnienia wykonanie kończy się,
+	 * zanim gniazdo dostanie odpowiedź na PUT — sterownik i tak musi pytać o status.
+	 */
+	private async pump() {
+		if (this.running) return;
+		this.running = true;
+		try {
+			for (;;) {
+				const rec = [...this.db.values()].find((r) => r.status === 'QUEUED');
+				if (!rec) break;
+				rec.status = 'PENDING';
+				this.changed();
+				const prints = PRINTING.includes(rec.kind);
+				if (prints && this.faults.printDelaySeconds) await this.sleep(this.faults.printDelaySeconds * 1000);
+				while (prints && rec.status === 'PENDING' && this.faults.noPaper && this.faults.noPaperMode === 'wait') await this.waitChange(60_000);
+				if (rec.status !== 'PENDING' || !this.db.has(rec.id)) continue; // restart w trakcie
+				this.execute(rec);
+				this.changed();
+			}
+		} finally {
+			this.running = false;
+		}
+	}
+
+	private execute(rec: Rec) {
+		try {
+			if (rec.kind === 'receipt') this.receipt(rec);
+			else if (rec.kind === 'daily_report') this.daily(rec);
+			else if (rec.kind === 'status') rec.response = { status: this.statusOf(rec.body.status.type) };
+			else if (rec.kind === 'direct_io') this.directIo(rec);
+			else this.configuration(rec);
+			rec.status = 'DONE';
+		} catch (e) {
+			if (!(e instanceof Fail)) throw e;
+			rec.status = 'ERROR';
+			rec.error = { code: e.code, description: e.text };
+		}
+		this.log(0, 'info', `Rozkaz ${rec.kind} ${rec.id}: ${rec.status}${rec.error ? ` ${rec.error.code} ${rec.error.description}` : ''}.`);
+	}
+
+	/** wybór: w trybie `error` brak papieru kończy rozkaz drukujący błędem 1037 (numer z tabeli s. 299). */
+	private requirePaper() {
+		if (this.faults.noPaper) throw new Fail(E.NO_PAPER);
+	}
+
+	private slotOf(ptu: string): number {
+		const slot = LETTERS.indexOf(ptu);
+		// ptu: „może przyjąć wartości stawek od A do G” — schemat sprawdza tylko długość 1.
+		if (ptu.length !== 1 || slot < 0 || this.vat[slot] === INACTIVE) throw new Fail(E.VAT);
+		return slot;
+	}
+
+	/** Zasada schodka podatkowego (article_obj.name): po obniżeniu stawki nie wolno jej podwyższyć. */
+	private checkProduct(name: string, slot: number, apply: boolean) {
+		const key = fiscalName(name);
+		const rate = this.vat[slot];
+		const seen = this.products.get(key);
+		if (seen && seen.lowered && rate > seen.rate) throw new Fail(E.VAT);
+		if (apply) this.products.set(key, { rate, lowered: (seen?.lowered ?? false) || (!!seen && rate < seen.rate) });
+	}
+
+	/** discount_markup_obj: „Procent musi być z zakresu 0,01...99.99. Rabat kwotowy nie może doprowadzić do ujemnego wyniku.” */
+	private discountOf(d: any, base: number): { delta: number; name: string } {
+		if (!d) return { delta: 0, name: '' };
+		const v = amount(d.value);
+		if (v === null || v === 0) throw new Fail(E.DISCOUNT);
+		const percent = d.type === 'percent_discount' || d.type === 'percent_markup';
+		if (percent && v > 9999) throw new Fail(E.DISCOUNT);
+		// wybór: procent zaokrąglany do grosza połówką w górę (dokument nie podaje).
+		const size = percent ? percentOf(base, v) : v;
+		const minus = d.type.endsWith('discount');
+		if (minus && size > base) throw new Fail(E.DISCOUNT);
+		return { delta: minus ? -size : size, name: d.name ?? (minus ? 'rabat' : 'narzut') };
+	}
+
+	private article(item: any): Line {
+		const kinds = Object.keys(item);
+		// items_array_item_obj: gałęzie anyOf bez `required`, więc `{}` przechodzi schemat.
+		if (kinds.length !== 1) throw new Fail(E.DATA);
+		if (kinds[0] !== 'article') throw new Fail(NOT_EMULATED, `Emulator: pozycja ${kinds[0]} (zaliczka/kaucja) nie jest emulowana`);
+		const a = item.article;
+		if (!a.name.trim()) throw new Fail(E.NAME);
+		const slot = this.slotOf(a.ptu);
+		const qty = quantity(a.quantity);
+		if (!qty || qty.digits === 0n) throw new Fail(E.QUANTITY);
+		const price = amount(a.price);
+		if (price === null || price === 0) throw new Fail(E.PRICE);
+		const gross = lineValue(price, qty);
+		// value: „Wartość kontrolna równa quantity x price”.
+		if (amount(a.value) !== gross) throw new Fail(E.VALUE);
+		this.checkProduct(a.name, slot, false);
+		const d = this.discountOf(a.discount_markup, gross);
+		const extra: string[] = [];
+		if (a.description) extra.push(`  Opis: ${a.description}`);
+		if (a.code) extra.push(`  Kod (${a.code.print_as}): ${a.code.value}`);
+		return { name: a.name, qty, unit: a.unit ?? '', slot, price, gross, discount: d.delta, discountName: d.name, value: gross + d.delta, extra };
+	}
+
+	/**
+	 * Rabat/narzut na cały paragon rozłożony na stawki. wybór: dokument nie mówi, czy
+	 * summary.total jest przed nim, czy po nim — emulator: total = suma pozycji (opis pola
+	 * wymienia tylko rabaty „do pozycji”), do zapłaty = total ± rabat; procent osobno
+	 * w każdej stawce, kwota proporcjonalnie, reszta groszy w największej.
+	 */
+	private spread(groups: number[], d: any): { groups: number[]; name: string } {
+		if (!d) return { groups, name: '' };
+		const total = sumOf(groups);
+		const { delta, name } = this.discountOf(d, total);
+		const percent = d.type.startsWith('percent');
+		const share = percent
+			? groups.map((g) => (d.type.endsWith('discount') ? -1 : 1) * percentOf(g, amount(d.value)!))
+			: groups.map((g) => (total ? Math.trunc((g * delta) / total) : 0));
+		if (!percent) share[groups.indexOf(Math.max(...groups))] += delta - sumOf(share);
+		return { groups: groups.map((g, i) => g + share[i]), name };
+	}
+
+	private receipt(rec: Rec) {
+		const r = rec.body.receipt;
+		const lines: Line[] = r.items.map((item: any) => this.article(item));
+		if (r.buyer?.e_document) throw new Fail(NOT_EMULATED, 'Emulator: eDokument nie jest emulowany');
+		const total = sumOf(lines.map((l) => l.value));
+		// summary.total: „Kontrolna wartość paragonu zawierająca wartość wszystkich pozycji”.
+		if (amount(r.summary.total) !== total) throw new Fail(E.TOTAL);
+		const raw = Array(SLOTS).fill(0);
+		for (const l of lines) raw[l.slot] += l.value;
+		const { groups, name: discountName } = this.spread(raw, r.summary.discount_markup);
+		const due = sumOf(groups);
+		const payIn = amount(r.summary.pay_in);
+		if (payIn === null || payIn < due) throw new Fail(E.PAYMENT);
+		// wybór: bez `payments` cała wpłata to gotówka; z `payments` ich suma = pay_in, reszta
+		// (pay_in − do zapłaty) tylko z gotówki, a podane `change` musi się z nią zgadzać.
+		const payments: { label: string; value: number; cash: boolean }[] = [];
+		for (const p of r.payments ?? [{ cash: { value: r.summary.pay_in } }]) {
+			const [key, v] = Object.entries(p)[0] ?? [];
+			if (!key) throw new Fail(E.PAYMENT);
+			if (key === 'currency') throw new Fail(NOT_EMULATED, 'Emulator: płatność w walucie obcej nie jest emulowana');
+			const value = amount((v as any).value);
+			if (value === null) throw new Fail(E.PAYMENT);
+			payments.push({ label: (v as any).name ?? PAYMENT_LABELS[key], value, cash: key === 'cash' });
+		}
+		const change = payIn - due;
+		if (sumOf(payments.map((p) => p.value)) !== payIn) throw new Fail(E.PAYMENT);
+		if (change > sumOf(payments.filter((p) => p.cash).map((p) => p.value))) throw new Fail(E.PAYMENT);
+		if (r.summary.change !== undefined && amount(r.summary.change) !== change) throw new Fail(E.PAYMENT);
+		for (const l of lines) this.checkProduct(l.name, l.slot, false);
+		this.requirePaper();
+
+		for (const l of lines) this.checkProduct(l.name, l.slot, true);
+		const tax = groups.map((g, i) => taxOf(g, this.vat[i]));
+		for (let i = 0; i < SLOTS; i++) {
+			this.totals.gross[i] += groups[i];
+			this.totals.tax[i] += tax[i];
+		}
+		this.totals.receipts += 1;
+		const number = ++this.receiptNo;
+		rec.jpkid = ++this.jpkid;
+		const info = r.system_info ?? {};
+		this.print('receipt', 'PARAGON FISKALNY', [
+			...(r.buyer?.nip ? [lr('NIP NABYWCY', r.buyer.nip)] : []),
+			...lines.flatMap((l) => [
+				lr(l.name, `${l.qty.text}${l.unit ? ` ${l.unit}` : ''} x${money(l.price)} ${money(l.gross)}${LETTERS[l.slot]}`),
+				...l.extra,
+				...(l.discount ? [lr(`  ${l.discountName}`, money(l.discount))] : [])
+			]),
+			DIVIDER,
+			...(due !== total ? [lr('SUMA', money(total)), lr(discountName, money(due - total))] : []),
+			...groups.flatMap((g, i) => (g ? [lr(saleLabel(this.vat, i, ''), money(g))] : [])),
+			...groups.flatMap((g, i) => (g && this.vat[i] < EXEMPT ? [lr(`PTU ${LETTERS[i]} ${rateText(this.vat[i])} %`, money(tax[i]))] : [])),
+			lr('SUMA PTU', money(sumOf(tax))),
+			lr('SUMA PLN', money(due)),
+			DIVIDER,
+			...payments.map((p) => lr(p.label, money(p.value))),
+			...(change ? [lr('RESZTA', money(change))] : []),
+			...this.printout(r.printout_lines ?? []),
+			...(info.system_number ? [lr('Nr sys.', info.system_number.value)] : []),
+			lr(`#${number} ${info.cashier_name ?? 'KASA'} ${info.cash_number ?? '1'}`, fmtDateTime(this.now()))
+		]);
+		if (r.device_control) this.log(0, 'info', `device_control: ${JSON.stringify(r.device_control)} — emulator tylko zapisuje.`);
+	}
+
+	/** printout_lines: część niefiskalna pod paragonem (kody i grafika jako opis w nawiasie). */
+	private printout(list: any[]): string[] {
+		if (!list.length) return [];
+		return [
+			DIVIDER,
+			...list.map((l) => {
+				const [key, v] = Object.entries(l)[0] ?? ['', {}];
+				const o = v as any;
+				if (key === 'textline' || key === 'ascii_art') return o.center ? center(o.text) : o.text;
+				if (key === 'barcode') return `[KOD KRESKOWY] ${o.text}`;
+				if (key === 'qrcode') return `[KOD QR] ${o.text}`;
+				if (key === 'graphic') return `[GRAFIKA ${o.number}]`;
+				if (key === 'special_line') return o.type === 'underline' ? '_'.repeat(40) : o.type === 'last_receipt_number' ? `Nr paragonu: ${this.receiptNo}` : '';
+				return '';
+			})
+		];
+	}
+
+	/**
+	 * Raport dobowy. Dokument opisuje tylko pole `date`. wybór (jak `#r` protokołu
+	 * klasycznego, s. 134–135): data ≠ zegar drukarki → 7, drugi raport zerowy tego dnia → 36.
+	 */
+	private daily(rec: Rec) {
+		const now = this.now();
+		const m = /([0-9]{2})[:/\-.]([0-9]{2})[:/\-.]([0-9]{4})$/.exec(rec.body.daily_report.date)!;
+		const date = `${m[3]}-${m[2]}-${m[1]}`;
+		if (date !== fmtDate(now)) throw new Fail(E.DATE);
+		const zero = this.totals.gross.every((g) => g === 0);
+		if (zero && this.dailyReports.some((d) => d.date === date)) throw new Fail(E.ZERO_DAILY);
+		this.requirePaper();
+		const entry: DailyEntry = { no: this.dailyReports.length + 1, date, at: `${fmtDateTime(now)}:${pad2(now.getSeconds())}`, totals: this.totals };
+		this.dailyReports.push(entry);
+		rec.jpkid = ++this.jpkid;
+		const info = rec.body.daily_report.system_info ?? {};
+		this.print('daily', `RAPORT FISKALNY DOBOWY NR ${entry.no}`, [
+			lr('DATA', date),
+			DIVIDER,
+			...salesBlock(this.vat, entry.totals),
+			DIVIDER,
+			...receiptCounters(entry.totals),
+			...(info.cashier_name || info.cash_number ? [lr(info.cashier_name ?? '', `KASA ${info.cash_number ?? ''}`)] : [])
+		]);
+		this.totals = emptyTotals();
+		// info.description „Ograniczenia”: po raporcie dobowym kasowane są rozkazy „zapisane
+		// w bazie przed poprzednim raportem”. wybór (tag „Raport dobowy” mówi tak o raporcie
+		// pakietem NOVITUS/XML): niepotwierdzone (STORED) też.
+		for (const r of [...this.db.values()]) {
+			if (r !== rec && (r.reportsBefore < this.dailyReports.length - 1 || r.status === 'STORED')) this.db.delete(r.id);
+		}
+	}
+
+	/** POST /api/v1/status: odczyty fiscal_memory, device, protected_memory (schemat definitions-status_obj). */
+	private statusOf(type: string) {
+		if (type === 'device') {
+			// wybór: przykład device_response wymienia tylko część liter — emulator podaje
+			// wyłącznie stawki aktywne; brak litery = stawka nieaktywna. Zwolniona: 'ZW'.
+			const active = [...Array(SLOTS).keys()].filter((i) => this.vat[i] !== INACTIVE);
+			return {
+				device: {
+					characters_per_line: 40,
+					name: DEVICE_NAME,
+					tax_rates: active.map((i) => ({ name: LETTERS[i], value: this.vat[i] === EXEMPT ? 'ZW' : zloty(this.vat[i]) })),
+					totals: active.map((i) => ({ invoice: '0.00', receipt: zloty(this.totals.gross[i]), tax_rate: LETTERS[i] })),
+					version: VERSION
+				}
+			};
+		}
+		if (type === 'fiscal_memory') {
+			const last = this.dailyReports.at(-1);
+			return {
+				fiscal_memory: {
+					daily_reports_count: this.dailyReports.length,
+					// wybór: bez raportu pole jest pominięte (dokument nie mówi, co wtedy).
+					...(last ? { last_daily_report_date: last.at } : {}),
+					max_daily_reports: 2195,
+					size: 130023424,
+					start_fiscal_date: `${this.startedAt}:00`,
+					tax_id: '0000000000',
+					unique_number: UNIQUE
+				}
+			};
+		}
+		return { protected_memory: { free: 1024 * 1024, label: `${UNIQUE}.0001`, last_jpkid: String(this.jpkid), number: 1, size: 1024 * 1024 } };
+	}
+
+	/**
+	 * direct_io: pakiet protokołu NOVITUS „łącznie z sumą kontrolną i znacznikami otwarcia
+	 * i zamknięcia” w base64 (nov_cmd.base64). Emulator zna dwa: `#v` (przykład `novitus`
+	 * w dokumencie) i `#o` (raport okresowy/miesięczny, s. 135–136 protokołu klasycznego).
+	 * wybór: odpowiedź `packet.value` to bajty odpowiedzi rozkazu; `#o` jej nie ma, więc "".
+	 */
+	private directIo(rec: Rec) {
+		const d = rec.body.direct_io;
+		if (d.xml_cmd) throw new Fail(NOT_EMULATED, 'Emulator: protokół XML w direct_io nie jest emulowany');
+		const bytes = Uint8Array.from(Buffer.from(d.nov_cmd.base64, 'base64'));
+		const n = bytes.length;
+		if (n < 6 || bytes[0] !== 0x1b || bytes[1] !== 0x50 || bytes[n - 2] !== 0x1b || bytes[n - 1] !== 0x5c) {
+			throw new Fail(NOT_EMULATED, 'Emulator: pakiet nie jest sekwencją ESC P … ESC \\');
+		}
+		const body = bytes.subarray(2, n - 2);
+		const cmd = splitCommand(body);
+		const packet = (value: Uint8Array) => ({ packet: { protocol: 'NOVITUS', value: Buffer.from(value).toString('base64') } });
+		if (cmd?.mnemonic === '#v' && !cmd.params.length) {
+			rec.response = packet(sequence(`1#R${DEVICE_NAME}/${VERSION}`, false)); // `1#R` typ `/` wersja (s. 20)
+			return;
+		}
+		if (cmd?.mnemonic !== '#o') throw new Fail(NOT_EMULATED, `Emulator: rozkaz ${cmd?.mnemonic ?? '?'} w direct_io nie jest emulowany`);
+		if (!verifyChecksum(body)) throw new Fail(E.CHECKSUM);
+		const p = cmd.params;
+		if (p.length !== 6 && p.length !== 7) throw new Fail(E.PARAM);
+		const kind = p.length === 7 && p[6] !== '' ? Number(p[6]) : 0;
+		if (kind !== 0 && kind !== 6) throw new Fail(E.PARAM); // wybór: tylko okresowy (0) i miesięczny (6)
+		const date = (y: string, mo: string, day: string) => {
+			const dt = new Date(2000 + Number(y), Number(mo) - 1, Number(day));
+			if (![y, mo, day].every((x) => /^\d{1,2}$/.test(x)) || dt.getDate() !== Number(day) || dt.getMonth() !== Number(mo) - 1) throw new Fail(E.PARAM);
+			return fmtDate(dt);
+		};
+		const [from, to] = [date(p[0], p[1], p[2]), date(p[3], p[4], p[5])];
+		const reports = this.dailyReports.filter((x) => x.date >= from && x.date <= to);
+		if (to < from || !reports.length) throw new Fail(E.PARAM); // s. 136, błąd 4
+		this.requirePaper();
+		const sum = emptyTotals();
+		for (const x of reports) addTotals(sum, x.totals);
+		this.jpkid += 1;
+		this.print('periodic', kind === 6 ? 'RAPORT FISKALNY MIESIĘCZNY' : 'RAPORT FISKALNY OKRESOWY', [
+			lr('ZAKRES', `${from} – ${to}`),
+			DIVIDER,
+			...reports.flatMap((x) => [lr(`RAPORT DOBOWY NR ${x.no}`, x.date), ...salesBlock(this.vat, x.totals), DIVIDER]),
+			center('PODSUMOWANIE'),
+			...salesBlock(this.vat, sum),
+			DIVIDER,
+			...receiptCounters(sum)
+		]);
+		rec.response = packet(new Uint8Array(0));
+	}
+
+	/**
+	 * configuration: dokument nie opisuje znaczenia numerów opcji (option_obj.key), więc
+	 * sterownik go nie używa. wybór: emulator to magazyn klucz → wartość; odczyt zwraca
+	 * tylko klucze wcześniej zaprogramowane.
+	 */
+	private configuration(rec: Rec) {
+		const c = rec.body.configuration;
+		if (c.operation === 'program') {
+			for (const o of c.options) this.config.set(o.key, o.value);
+			return;
+		}
+		const keys = [...this.config.keys()].sort((a, b) => a - b);
+		const picked =
+			c.operation === 'read_all'
+				? keys
+				: c.operation === 'read_array'
+					? keys.filter((k) => c.to_read.includes(k))
+					: keys.filter((k) => k >= (c.range.from ?? -Infinity) && k <= (c.range.to ?? Infinity));
+		rec.response = { configuration: picked.map((key) => ({ key, value: this.config.get(key)! })) };
+	}
+
+	private print(kind: string, title: string, lines: string[]) {
+		const printNo = ++this.printNo;
+		const now = this.now();
+		this.tape_.print(printNo, kind, now, [
+			BANNER,
+			center('NoviAPI — EMULACJA'),
+			lr('NIP 0000000000', `nr wydr.:${printNo}`),
+			center(title),
+			...lines,
+			lr(`JPKID ${this.jpkid}`, fmtDateTime(now)),
+			center(`{PL} ${UNIQUE}`),
+			BANNER
+		]);
+	}
+}
+
+function bearer(req: HttpRequest): string | null {
+	const h = req.headers.authorization ?? '';
+	return h.startsWith('Bearer ') ? h.slice(7).trim() : null;
+}
+
+function tokenError(description: string): Reply {
+	return { status: 401, json: { exception: { code: X.token, description } } };
+}
+
+const NOVIAPI_CONTROLS: Control[] = [
+	{ key: 'noPaper', label: 'Brak papieru (device: ERROR 1037)', type: 'checkbox', group: 'fault' },
+	{
+		key: 'noPaperMode',
+		label: 'Rozkaz drukujący bez papieru (dokument milczy — oba warianty)',
+		type: 'select',
+		group: 'setting',
+		options: [
+			['error', 'kończy się ERROR 1037, nic nie drukuje'],
+			['wait', 'czeka w PENDING, drukuje po włożeniu papieru']
+		]
+	},
+	{ key: 'printDelaySeconds', label: 'Opóźniony druk — PENDING przez [s]', type: 'number', group: 'fault', min: 0, max: 120, step: 0.5 },
+	{ key: 'responseDelaySeconds', label: 'Opóźnienie każdej odpowiedzi HTTP [s]', type: 'number', group: 'fault', min: 0, max: 120, step: 0.5 },
+	{ key: 'dropAfterPost', label: 'Zerwanie po POST (rozkaz zapisany jako STORED, brak odpowiedzi)', type: 'checkbox', group: 'fault' },
+	{ key: 'dropAfterPut', label: 'Zerwanie po PUT (rozkaz potwierdzony i wykonany, brak odpowiedzi)', type: 'checkbox', group: 'fault' },
+	{
+		key: 'error500',
+		label: 'Błąd 500 „Internal server error”',
+		type: 'select',
+		group: 'fault',
+		options: [
+			['off', 'wyłączony'],
+			['post', 'na POST (nic nie zapisane)'],
+			['put', 'na PUT (rozkaz mimo to potwierdzony)'],
+			['get', 'na GET statusu']
+		]
+	},
+	{ key: 'noSpace', label: 'Brak miejsca w pamięci chronionej (507 na POST)', type: 'checkbox', group: 'fault' },
+	{ key: 'offline', label: 'Nie odpowiada (połączenie przyjęte, cisza)', type: 'checkbox', group: 'fault' },
+	{ key: 'expireToken', label: 'Unieważnij token teraz (termin minął)', type: 'checkbox', group: 'fault' },
+	{ key: 'restart', label: 'Restart drukarki (token pusty, baza rozkazów zostaje)', type: 'checkbox', group: 'fault' }
+];

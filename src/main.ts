@@ -1,5 +1,5 @@
 // Symulator drukarek fiskalnych — uruchomienie wszystkich emulatorów i strony.
-// bun start [--only posnet,thermal,elzab] [--posnet-port 9100] [--thermal-port 6001] [--elzab-port 9200] [--web 9180] [--lan]
+// bun start [--only posnet,thermal,noviapi,elzab] [--posnet-port 9100] [--thermal-port 6001] [--noviapi-port 8888] [--elzab-port 9200] [--web 9180] [--lan]
 // Domyślnie wyłącznie 127.0.0.1; `--lan` otwiera gniazda i stronę na 0.0.0.0 bez
 // żadnego uwierzytelniania.
 import { networkInterfaces } from 'node:os';
@@ -7,6 +7,7 @@ import { startWeb, type Emulator } from './core/web.ts';
 import { startElzab } from './elzab/server.ts';
 import { startPosnet } from './posnet/server.ts';
 import { startThermal } from './thermal/server.ts';
+import { startNoviapi } from './noviapi/server.ts';
 
 /**
  * Rejestr emulatorów: kolejna drukarka to katalog `src/<id>` z serwerem zwracającym
@@ -15,6 +16,7 @@ import { startThermal } from './thermal/server.ts';
 const EMULATORS: Record<string, { port: number; start: (o: { host: string; port: number }) => Emulator }> = {
 	posnet: { port: 9100, start: startPosnet },
 	thermal: { port: 6001, start: startThermal },
+	noviapi: { port: 8888, start: startNoviapi },
 	// Port: dokument ELZAB go nie podaje (<eth_ip_port> to tylko zakres 1–65534, s. 24).
 	elzab: { port: 9200, start: startElzab }
 };

@@ -1,6 +1,7 @@
 # Novitus Thermal — rozkazy dla sterownika
 
-Sterownik TrainOne dla Novitusa używa NoviAPI, bo dokument Thermal nie opisuje pracy po sieci.
+> Sterownik Front Desku (TrainOne) nie używa Thermal — dla drukarek Novitus mówi NoviAPI
+> ([docs/noviapi.md](noviapi.md), decyzja 2026-12-17, TO-2017). Emulator Thermal zostaje i działa.
 
 Specyfikacja sterownika programu sprzedaży (TrainOne) dla drukarek Novitus w protokole
 Thermal („protokół klasyczny”). Źródło: `specs/novitus-113-online.pdf` (wersja 1.13 online),

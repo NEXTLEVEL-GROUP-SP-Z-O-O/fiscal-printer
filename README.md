@@ -16,10 +16,11 @@ bun test
 
 | Opcja | Domyślnie | Znaczenie |
 |---|---|---|
-| `--only posnet,thermal,elzab` | wszystkie | które drukarki uruchomić |
+| `--only posnet,thermal,noviapi,elzab` | wszystkie | które drukarki uruchomić |
 | `--posnet-port N` | 9100 | gniazdo POSNET Online |
 | `--thermal-port N` | 6001 | gniazdo Novitus Thermal |
 | `--elzab-port N` | 9200 | gniazdo ELZAB (ElzabSTX); dokument nie podaje portu domyślnego |
+| `--noviapi-port N` | 8888 | serwer HTTP Novitus NoviAPI |
 | `--web N` | 9180 | strona z taśmą, dziennikiem i awariami |
 | `--lan` | wyłączone | nasłuch na 0.0.0.0 zamiast 127.0.0.1 — **bez żadnego hasła**; każdy w sieci może drukować i zmieniać stan |
 
@@ -38,6 +39,7 @@ ELZAB_EMULATOR_READY printer=127.0.0.1:53203 web=http://127.0.0.1:53186/?device=
 | `src/posnet` | POSNET Online (ramka `STX … #CRC ETX`) | `posnet-pot-i-dev-37.pdf` | komentarze w `src/posnet/printer.ts` |
 | `src/thermal` | Novitus Thermal, „protokół klasyczny” (`ESC P … ESC \`, suma XOR) | `novitus-113-online.pdf` | [docs/thermal.md](docs/thermal.md) |
 | `src/elzab` | ELZAB ElzabSTX, drukarki online (`STX … FS … CRC16 ETX`, CRC-16/ARC) | `elzab-stx-drukarki.pdf`, `elzab-stx-podstawy.pdf`, `elzab-drukarki-online.pdf` | [docs/elzab.md](docs/elzab.md) |
+| `src/noviapi` | Novitus NoviAPI 1.0.4 (REST/JSON po HTTP, token JWT, kolejka rozkazów) | `noviapi.json` | [docs/noviapi.md](docs/noviapi.md) — także awarie |
 
 Każda drukarka ma osobny stan (stawki, liczniki, taśma, awarie). Wspólne części — taśma, dziennik, stawki PTU, strona — leżą w `src/core`. Kolejna drukarka to nowy katalog `src/<id>` z serwerem i klientem scenariuszy plus jeden wpis w rejestrze `src/main.ts`. Zachowanie, którego wspólny scenariusz nie zna, drukarka deklaruje w swoim kliencie z numerem strony (`unsupported`, `noPaperCancels`) — tak ELZAB zgłasza samoczynne anulowanie paragonu bez papieru.
 
@@ -66,5 +68,5 @@ Każda drukarka ma osobny stan (stawki, liczniki, taśma, awarie). Wspólne czę
 - Że prawdziwa drukarka zachowuje się tak samo. Tam, gdzie dokument milczy, emulator wybiera (komentarze „wybór” w kodzie) — sterownik nie może na tym polegać.
 - Niczego o fiskalizacji, pamięci fiskalnej, JPK ani e-paragonach — tych rozkazów nie ma.
 - Zgodności z innymi modelami i wersjami oprogramowania (np. długość nazwy towaru 40 albo 60 znaków).
-- Obsługi kaucji, faktur, kasjerów, NoviAPI i protokołu XML — poza zakresem; dla ELZAB także ElzabESC, kas wirtualnych, pozycji korekcyjnych i rabatów `LDS`/`LIS`.
+- Obsługi kaucji, faktur, kasjerów i protokołu XML — poza zakresem; dla ELZAB także ElzabESC, kas wirtualnych, pozycji korekcyjnych i rabatów `LDS`/`LIS` (w NoviAPI emulowane są paragon, raporty, odczyt stanu, kolejka i token).
 - Działania przez RS-232/USB — tylko TCP.
