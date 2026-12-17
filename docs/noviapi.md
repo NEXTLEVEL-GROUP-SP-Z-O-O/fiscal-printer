@@ -2,123 +2,140 @@
 
 Specyfikacja sterownika programu sprzedaży (TrainOne) dla drukarek Novitus w protokole NoviAPI
 1.0.4 (REST/JSON po HTTP). Źródło: `specs/noviapi.json` (OpenAPI, poza repozytorium) — w kolumnie
-„źródło” nazwa ścieżki, schematu albo przykładu. Modele wg dokumentu: POINT 1.00, HD II Online 3.50,
-Deon Online 310, Bono Online 300, INFIS 1.30. Emulator `src/noviapi` zachowuje się tak samo; miejsca
-oznaczone w kodzie „wybór” nie są gwarancją zachowania prawdziwej drukarki — sterownik nie może na
-nich polegać (sekcja „Dokument milczy”).
+„źródło” nazwa ścieżki, schematu albo przykładu; „s.” to strona protokołu klasycznego
+`novitus-113-online.pdf` (pakiety `direct_io`). Modele wg dokumentu: POINT 1.00, HD II Online 3.50,
+Deon Online 310, Bono Online 300, INFIS 1.30. Wzorem 1:1 dla sterownika Dart jest klient
+referencyjny `src/noviapi/reference-client.ts`; macierz zgodności: `docs/zgodnosc-noviapi.md`.
+Miejsca oznaczone w emulatorze „wybór” nie są gwarancją zachowania prawdziwej drukarki.
 
 ## Połączenie i dane
 
 - HTTP (HTTPS po wgraniu certyfikatu), UTF-8, JSON. Port serwera 1 = 8888, kolejne do 8897; jeden
   serwer = jedno stanowisko POS (info.description „Uruchomienie protokołu NoviApi”).
-- Każde żądanie poza `GET /api/v1` i `GET /api/v1/token`: nagłówek `Authorization: Bearer <token>`.
-- **Kwoty, ceny, ilości i stawki to napisy w złotych z kropką**: `"3.49"`, `"1.5"`, `"23.00"`.
-  Liczba JSON zamiast napisu = 400. Kwota: do 9 cyfr i 2 po kropce; ilość do 6 po kropce.
-- Sterownik zawsze wysyła `Content-Length` (także `0` przy `PATCH /token`).
-- Identyfikator rozkazu: 32 znaki (`created.request.id`). Sterownik zapisuje go trwale **przed** PUT.
+- Nagłówki: `User-Agent: NoviApi` (przykłady cURL i Python), `Content-Type: application/json`,
+  `Content-Length` przy każdym ciele (także `0` przy `PATCH /token`), `Authorization: Bearer <token>`
+  wszędzie poza `GET /api/v1` i `GET /api/v1/token`.
+- **Kwoty, ceny, ilości i stawki to napisy z kropką**: `"3.49"`, `"1.5"`, `"23.00"`. Liczba JSON
+  zamiast napisu = 400. Sterownik wysyła kwoty zawsze z cyfrą przed kropką i dwiema po niej.
+- Id rozkazu: 32 znaki (`created.request.id`), zapisane trwale razem z id sprzedaży.
 
 ## Rozkazy
 
 | Rozkaz | Żądanie | Odpowiedź | Błędy | Źródło |
 |---|---|---|---|---|
 | test komunikacji | `GET /api/v1` | 200 | — | `CommTest` |
-| token | `GET /api/v1/token` | 200 `{token, expiration_date}` (UTC `yyyy-MM-ddThh:mm:ssZ`, 20 min) | 429 kod 2 + `allowed_refresh_date`; **aktualny token skasowany** | `GetToken`, `token-2`, `too_many_token_requests` |
-| odświeżenie | `PATCH /api/v1/token`, ostatni token (może być po terminie), ciało puste | 200 nowy token; nie liczy się do limitu 10/h | 401 | `RefreshToken` |
-| paragon | `POST /api/v1/receipt` `{receipt:{items, payments?, summary:{total, pay_in, change?}, buyer?:{nip}, system_info?}}` | 201 `{request:{id, status:"STORED"}}` | 400 kod 7 (JSON) / 8 (`errors[]`), 401, 409 kod 11 (raport czeka), 500, 507 | `PostReceipt`, schemat `post` |
-| potwierdzenie | `PUT /api/v1/receipt/{id}` | 200 `CONFIRMED` | 401, 403 kod 6 (inny rozkaz potwierdzony — **token skasowany**), 404, 409 | `PutReceipt` |
-| status | `GET /api/v1/receipt/{id}?timeout=ms` | 200 `{device:{status, error?}, request:{id, status, jpkid?, error?}}` | 401, 404, 500 | `GetReceipt`, `get-2` |
-| usunięcie | `DELETE /api/v1/receipt/{id}` — tylko STORED/QUEUED | 200 `DELETED` | 400 kod 9 | `DeleteReceipt` |
-| kolejka | `GET` / `DELETE /api/v1/queue` | `{requests_in_queue}` / `{status:"DELETED"}` — DELETE kasuje **niepotwierdzone** | 401 | `GetQueue`, `DeleteQueue` |
-| raport dobowy | `POST /api/v1/daily_report` `{daily_report:{date:"dd/MM/yyyy"}}`, potem PUT/GET jak paragon | GET bez pola `id` | 409 kod 10 — w kolejce są rozkazy | `PostDailyReport`, `post-4`, `get-3` |
-| odczyt stanu | `POST /api/v1/status` `{status:{type}}`: `device` (stawki, totalizery), `fiscal_memory`, `protected_memory` (`last_jpkid`) | `request.response.status.<type>` | jak paragon | `post-8`, `get-7` |
-| raport miesięczny | `POST /api/v1/direct_io` `{direct_io:{nov_cmd:{base64}}}` z pakietem `#o` protokołu klasycznego (docs/thermal.md, s. 135–136) | DONE | ERROR z kodem protokołu klasycznego | `post-9`, `get-8` |
+| token | `GET /api/v1/token` | 200 `{token, expiration_date}` (UTC, domyślnie 20 min) | 429 kod 2 + `allowed_refresh_date`; **aktualny token skasowany** | `token-2`, `too_many_token_requests` |
+| odświeżenie | `PATCH /api/v1/token`, ostatni token (może być po terminie), ciało puste | 200 nowy token; nie liczy się do limitu (domyślnie 10/h) | 401 | `RefreshToken` |
+| paragon | `POST /api/v1/receipt` `{receipt:{items, payments, summary:{total, pay_in}, buyer?:{nip}}}` | 201 `{request:{id, status:"STORED"}}` | 400 kod 7/8, 401, 409 kod 11, 500, 507 kod 14 | schemat `post` |
+| potwierdzenie | `PUT /api/v1/receipt/{id}` | 200 `CONFIRMED` | 401, 403 kod 6 (**token skasowany**), 404, 409 kod 11 + `daily_report_id`, 500 | `PutReceipt` |
+| stan | `GET /api/v1/receipt/{id}?timeout=ms` | 200 `{device:{status, error?}, request:{status, id?, jpkid?, e_document?, error?}}` | 401, 404, 500 | `get-2` |
+| usunięcie | `DELETE /api/v1/receipt/{id}` — tylko STORED/QUEUED | 200 `DELETED` | 400 kod 9, 404 | `DeleteReceipt` |
+| odczyt stanu | `POST /api/v1/status` `{status:{type:"device"}}` → PUT → GET | `request.response.status.device`: `tax_rates`, `totals`, `name` | jak paragon | `post-8`, `get-7` |
+| tryb fiskalny | `POST /api/v1/direct_io` z `nov_cmd.base64` = `G1AyMyNzG1w=` (`ESC P 23#s ESC \`, s. 13) | `packet.value` = `ESC P 2#X <błąd>;<fiskalizacja>;…<suma> ESC \` (s. 14–15; 0 szkoleniowy, 1 fiskalny — s. 19) | jak paragon | `post-9`, `packet_obj`, przykład `novitus_response` |
+| raport miesięczny | `direct_io` z `#o` rodzaj 6 (s. 135), np. 11/2026: `G1AyNjsxMTsxOzI2OzExOzMwOzYjbw0NQjcbXA==` | DONE = **przyjęty** (nie „wydrukowany”) | ERROR → do sprawdzenia | `get-8` |
+| raport dobowy | `POST /api/v1/daily_report` `{daily_report:{date:"dd/MM/yyyy"}}` → PUT → GET | GET bez `id` | 409 kod 10 — w kolejce są rozkazy | `post-4`, `get-3` |
+| kolejka | `GET`/`DELETE /api/v1/queue` | — | — | **sterownik nie używa**: opis DELETE („nieprzetworzone”) przeczy odpowiedzi („niepotwierdzone”) |
 
-Pozycja: `{article:{name (1–60), ptu "A"…"G", quantity, price, value = quantity×price, unit?,
-discount_markup?:{type: percent_discount|percent_markup|value_discount|value_markup, value, name?}}}`.
-Płatności: `cash` `{value}`, `card`/`transfer`/`other`/`credit`/`account`/`cheque`/`coupon`/`mobile`/
-`voucher` `{value, name?}`. NIP nabywcy: `buyer.nip` (1–16 znaków). Stany rozkazu: STORED → (PUT) QUEUED
-→ PENDING → DONE | ERROR; poza tym UNKNOWN (dokument go nie opisuje). Drukarka wykonuje rozkaz dopiero po PUT.
+Pozycja: `{article:{name, ptu, quantity, price, value, discount_markup?:{type:"value_discount", value}}}`.
+Płatności: klucze `cash` `{value}` oraz `card`, `transfer`, `other`, `credit`, `account`, `cheque`,
+`coupon`, `mobile`, `voucher` `{value, name?}` (nazwa 1–24). NIP nabywcy: `buyer.nip`. Stany rozkazu:
+STORED → (PUT) QUEUED → PENDING → DONE | ERROR; poza tym UNKNOWN. Drukuje dopiero rozkaz po PUT.
 
-## Sekwencja paragonu
+## Klient referencyjny — trzy kroki
 
-1. Token: `GET` raz przy starcie; potem `PATCH` przed `expiration_date` albo po 401. `GET` tylko,
-   gdy `PATCH` odda 401. Nigdy pętla `GET` (11. w godzinie = 429 i blokada do `allowed_refresh_date`).
-2. `GET /api/v1/queue`. Gdy > 0, najpierw rozstrzygnij zapisane id z poprzednich prób (krok 6); obce
-   niepotwierdzone usuń `DELETE /api/v1/queue`; gdy dalej > 0, czekaj — coś jest potwierdzone.
-3. Migawka: `status device` → totalizery `receipt` każdej stawki (dowód, czy paragon wszedł do pamięci).
-4. `POST /api/v1/receipt` z `value`, `total`, `pay_in` policzonymi przez sterownik do grosza.
-   Bezpiecznie: `pay_in = total`, suma `payments` = `pay_in`, bez `summary.discount_markup` i `change`.
-   Nazwa do 40 znaków, NIP po sprawdzeniu sumy kontrolnej. Zapisz `id`.
-5. `PUT /api/v1/receipt/{id}`.
-6. `GET /api/v1/receipt/{id}?timeout=1000` w pętli aż do DONE/ERROR/UNKNOWN; `device.status = ERROR`
-   (np. 1037 brak papieru) pokazuje operatorowi, ale **nie przerywa** czekania.
+Magazyn zapisanych id (`IdStore`: `list`, `save`, `remove`) jest wstrzykiwany — w Dart plik albo baza,
+który przeżywa restart POS. Wpis: `{id, saleId, mayBeConfirmed, before}`; `mayBeConfirmed` zapisany
+**przed** wysłaniem PUT, cofnięty po odmowie z odpowiedzią (401/403/404/409); `before` = totalizery.
+
+1. **`check(saleId, receipt)` — przed pobraniem pieniędzy.**
+   1. Rozstrzyga każde zapisane id z poprzednich prób: STORED → `DELETE {id}` (nigdy PUT); inny stan →
+      wynik tamtej sprzedaży (zwracany w `previous`). Gdy coś zostaje w toku — odmowa.
+   2. `GET /api/v1` → 200; token (`PATCH`, `GET` tylko w budżecie); `23#s` → tryb fiskalny;
+      `status device` → `device.status = OK`, stawki i totalizery (odczyt tuż przed POST).
+   3. Własna walidacja i wyliczenie kwot (niżej), potem `POST /api/v1/receipt` → id do magazynu.
+      Odmowa POST (400, 409, 507, 500, cisza) = odmowa przed płatnością. Rozkaz STORED bez PUT się
+      nie drukuje („Ogólne informacje”), więc sierota po zgubionej odpowiedzi jest bezpieczna.
+2. **Płatność.** Nieudana → `cancel(saleId)` = `DELETE {id}` (inaczej usunie go następny `check`).
+3. **`print(saleId)` — po płatności.** PUT wyłącznie dla id **tej** próby i wyłącznie przy STORED,
+   potem `GET ?timeout` aż do stanu końcowego albo limitu sterownika; wynik według tabeli niżej.
+
+`resolvePending()` rozstrzyga magazyn bez nowej sprzedaży (start sterownika, odłożony odczyt).
+Metody idą po kolei: najwyżej jeden potwierdzony rozkaz naraz, **łącznie z odczytami stanu** —
+odczyt wysłany w czasie wykonania paragonu dostaje 403, a 403 kasuje token.
+
+**Walidacja przed POST** (sterownik liczy sam, bo schemat przepuszcza `{}`, `""`, `"."`, `ptu` spoza
+A–G i złą sumę, a drukarka odrzuca je dopiero przy wykonaniu): 1–255 pozycji; nazwa 1–40 znaków
+drukowalnych (Bono Online 1.10 i Deon Online 1.40 — s. 92); stawka podana **wartością** (`23.00`,
+`ZW`) i zamieniona na literę z `tax_rates` — brak wartości = odmowa; ilość dodatnia,
+`^\d{1,9}(\.\d{1,6})?$`; `value` = ilość × cena do grosza, połówka w górę (s. 93, 284, 288); rabat tylko kwotowy
+w pozycji, mniejszy od wartości; `total` = suma po rabatach; `pay_in` = `total` = suma płatności
+(1–16); bez `change` i `summary.discount_markup`; NIP = 10 cyfr z poprawną sumą kontrolną.
+
+**Token**: `GET` raz, potem `PATCH` przed `expiration_date` i po każdym 401. Budżet `GET`: 10 na
+godzinę (wartość domyślna — może być mniejsza). 429 → do `allowed_refresh_date` żadnego `GET`;
+sprzedaż w tym czasie: odmowa w `check`, po płatności wynik „ręcznie”, nigdy nowy paragon.
 
 ## Co się stało → co robi sterownik
 
-| Sytuacja | Sterownik | Dlaczego bezpieczne |
+| Sytuacja | Sterownik | Wynik |
 |---|---|---|
-| POST: brak odpowiedzi, 500, 401 | `GET /queue`; > 0 → `DELETE /api/v1/queue`; nowy POST | niepotwierdzony rozkaz nigdy się nie drukuje; DELETE kasuje tylko niepotwierdzone |
-| POST: 400 | błąd danych, nic nie zapisane — popraw i wyślij nowy | walidacja przed zapisem (tag „Wykonywanie rozkazów”) |
-| POST/PUT: 409 kod 11 | czekaj na `daily_report_id` (GET), potem powtórz | raport blokuje kolejkę |
-| PUT: brak odpowiedzi, 500 | **nie** PUT, **nie** POST — `GET` id | 500 może przyjść po potwierdzeniu |
-| PUT: 401 | odśwież token, `GET` id; PUT tylko przy STORED | nie potwierdzaj drugi raz w ciemno |
-| PUT: 403 | nowy token (`GET`), czekaj aż kolejka nie ma potwierdzonych, `GET` id; PUT tylko przy STORED | — |
-| GET: STORED | PUT | potwierdzenie nie dotarło |
-| GET: QUEUED / PENDING | czekaj (bez limitu z punktu widzenia paragonu; operator może przerwać) | ponowny POST przy PENDING = dwa paragony, gdy drukarka dokończy (np. po włożeniu papieru) |
-| GET: DONE | sukces; zapisz `jpkid` | — |
-| GET: ERROR | migawka totalizerów bez zmian → pokaż błąd, nowy paragon wolno; zmiana → stop, operator | dokument nie mówi, czy ERROR wyklucza wydruk |
-| GET: UNKNOWN, 404 przed DONE | jak ERROR, ale bez automatycznej powtórki | znaczenie nieopisane |
-| GET: brak odpowiedzi | ponów GET (status żyje w bazie drukarki) | — |
-| restart drukarki | token pusty → `GET /token`; dalej jak wyżej po zapisanym id | — |
-| anulowanie koszyka | przed POST nic; po POST, przed PUT → `DELETE` id; po PUT tylko gdy QUEUED → `DELETE` (200 = nie wydrukuje) | DELETE odmawia (400) przy PENDING/DONE |
-
-Raport dobowy: kolejka pusta → POST → PUT → GET do DONE/ERROR. ERROR 36 (drugi zerowy) i 7 (data) to
-odmowa bez druku. Raport nie przechodzi w kolejce przed niepotwierdzonymi rozkazami (409 kod 10).
+| GET: DONE (bez `e_document` albo `printed…`) | zapisz `jpkid` | **wyszedł** — jedyny sukces |
+| GET: DONE z `e_document` `not_printed…` | — | ręcznie (sterownik eDokumentu nie wysyła) |
+| GET: ERROR | `status device`: totalizery = `before` | nie wyszedł; inne albo brak odczytu → ręcznie |
+| GET: UNKNOWN | — | ręcznie, bez powtórki (np. restart w PENDING) |
+| GET: 404 po PUT, który mógł dojść | — | ręcznie (zerowanie kolejki, `DELETE /queue` innego POS) |
+| GET: QUEUED/PENDING do limitu | id zostaje w magazynie | ręcznie z komunikatem o papierze; `resolvePending` może dać DONE |
+| GET: brak odpowiedzi, 500 | ponawiaj GET do limitu | ręcznie, id zostaje |
+| PUT: brak odpowiedzi, 500 | **nie** PUT, **nie** POST — GET tego id | wg stanu (STORED → PUT, najwyżej 3) |
+| PUT: 401 | odśwież token, ten sam PUT raz | wg GET |
+| PUT: 403 kod 6 | nowy token (budżet), GET | STORED → nie wyszedł (usunie go następny `check`) |
+| PUT: 404 (żaden PUT nie dostał 200/500/ciszy) | — | nie wyszedł — rozkaz nigdy nie potwierdzony |
+| PUT: 409 kod 11 | czekaj na `daily_report_id`, GET | STORED → PUT; 404 → nie wyszedł (raport skasował niepotwierdzony) |
+| brak tokenu przed PUT (429, budżet) | PUT nie wysłany | ręcznie, odczyt odłożony; potem STORED → DELETE |
+| zapisane id poprzedniej próby | STORED → DELETE; reszta jak wyżej | nigdy PUT |
 
 ## Dokument milczy albo sobie przeczy (emulator: „wybór”; sterownik: droga obok)
 
 | Miejsce | Wybór emulatora | Droga sterownika |
 |---|---|---|
-| kody `request.error.code` — tylko przykład 1521 | numery z tabeli protokołu klasycznego (s. 297–300; 1521 ma tam ten sam tekst): 17 ilość, 18 stawka, 19 cena, 20 wartość, 26 płatność, 27 suma, 1004 rabat, 1037 papier, 7 data, 36 zerowy raport; 0 = nieemulowane | kod tylko do komunikatu; decyzja po statusie i migawce |
-| brak papieru przy wykonaniu | do wyboru: ERROR 1037 albo PENDING do włożenia papieru | obsłuż oba (tabela wyżej) |
-| ERROR po częściowym druku, znaczenie UNKNOWN | ERROR = nic nie wydrukowane; UNKNOWN po restarcie w trakcie | migawka totalizerów |
-| restart: los kolejki | baza zostaje, PENDING → UNKNOWN, token pusty | rozstrzygaj po zapisanym id |
-| ponowny PUT potwierdzonego id | bez skutku, 200 | PUT tylko przy STORED |
-| 401: kod dla „Token expired”/„not found” | 4 jak „Token incorrect” | rozróżniaj po HTTP 401 |
-| PATCH bez ciała | 400 | zawsze `Content-Length: 0` |
-| 500 na POST/PUT — zapisany? potwierdzony? | do wyboru w awariach (POST nic, PUT potwierdzony) | tabela wyżej |
-| `summary.discount_markup` przed/po `total` | total = suma pozycji, do zapłaty = total ± rabat | rabat tylko w pozycji |
-| `pay_in` ↔ `payments` ↔ `change`; reszta z karty | suma płatności = pay_in; reszta tylko z gotówki; `change` = pay_in − do zapłaty | pay_in = total, bez change |
-| zaokrąglenie rabatu procentowego, `value` „wg protokołu Novitus” | połówka w górę | wysyłaj rabat kwotowy policzony u siebie |
-| stawki nieaktywne w `status device` (przykład ma 5 liter) | brak litery = nieaktywna; zwolniona `ZW` | litera nieobecna = nie sprzedawaj |
-| `daily_report.date`: opis podaje 3 formaty, wzorzec bez `^` i z kropką | data ≠ zegar drukarki → ERROR 7 | dzisiejsza data `dd/MM/yyyy` w strefie klubu |
-| raport miesięczny — w NoviAPI go nie ma | `direct_io` z `#o`; `packet.value` = `""` | DONE = wydrukowany; ERROR = nie |
-| tryb błędów protokołu klasycznego w `direct_io` | pakiet bez własnej odpowiedzi | nie polegaj na `packet.value` |
-| `jpkid` — które dokumenty, czy kolejne | każdy wydruk (paragon, raporty) +1 | nie wnioskuj z różnicy numerów |
-| „numer ostatniego paragonu” | brak; S7 liczy `last_jpkid` | wynik po id rozkazu |
-| znaczenie numerów opcji `configuration` | magazyn klucz → wartość | nie używać |
-| górna granica `timeout`, pierwszy GET | 30 s; pierwszy GET odpowiada od razu | `timeout` ≤ 1000, pętla |
-| nazwa: schemat 60 znaków, protokół klasyczny dla Bono/Deon 40 (s. 92) | 60 | ≤ 40 znaków |
-| wpis błędu walidacji: przykład `type : Enum` bez korzenia, `receipt/…` z korzeniem | zawsze od korzenia | `errors[]` tylko do logu |
-| wzorzec kwoty dopuszcza `""` i `"."`; element `items` `{}` przechodzi schemat | ERROR przy wykonaniu (19 / 1005) | zawsze pełne kwoty |
-| przykład `done` bez `id`, `error` z `id` | `id` zawsze (poza raportem dobowym, gdzie schemat go nie ma) | nie wymagaj `id` w odpowiedzi |
-| nieznana ścieżka, `Transfer-Encoding` | 404 jak „Not found”, 411 | tylko ścieżki z tej tabeli, Content-Length |
-| czy kolejka jest wspólna dla 10 serwerów | jeden serwer | jedno stanowisko na port |
+| znaczenie QUEUED/PENDING/ERROR/UNKNOWN; czy ERROR wyklucza wydruk | ERROR = nic; UNKNOWN po restarcie | tabela wyżej; ERROR tylko z totalizerami |
+| kody `request.error.code` | numery z tabeli protokołu klasycznego (s. 297–300) | kod tylko do komunikatu |
+| brak papieru przy wykonaniu | ERROR 1037 albo PENDING do włożenia papieru | obsłuż oba |
+| restart: los kolejki | baza zostaje, PENDING → UNKNOWN, tokeny puste | rozstrzygaj po zapisanym id |
+| ponowny PUT potwierdzonego id | bez skutku | PUT tylko przy STORED |
+| zapis rozkazu przy 500/409 na POST | 500 nic, 409 nic | id nieznane → nigdy PUT |
+| `DELETE /api/v1/queue`: „nieprzetworzone” kontra „niepotwierdzone” | oba warianty (`queueDelete`) | nie używać; własne id `DELETE {id}` |
+| 409 kod 10 a STORED | ustawienie `dailyCountsStored` | raport przy pustym magazynie |
+| raport dobowy a STORED | kasuje niepotwierdzone (jak raport z menu) | 404 bez potwierdzenia = nie wyszedł |
+| kolejka i token przy kilku serwerach | kolejka wspólna, token i limit na serwer | 403 liczy się na serwer; totalizery widzą cudze paragony → ręcznie |
+| `summary.discount_markup`, `pay_in` ↔ `payments` ↔ `change` | total = suma pozycji; reszta z gotówki | rabat w pozycji; pay_in = total, bez change |
+| zaokrąglenie `value` i rabatu procentowego | połówka w górę | rabat kwotowy liczony u siebie |
+| stawka nieaktywna w `status device` | litera pominięta | stawka po wartości; brak = odmowa |
+| tryb szkoleniowy (NoviAPI nie ma pola) | `23#s` z polem „Fiskalizacja” | `23#s` przy każdym `check`; nieczytelny = odmowa. Wynik `23#s` w `direct_io` na urządzeniu niepotwierdzony; Tryb 23 opisany dla 7 stawek (s. 14) |
+| wynik `#o` w `direct_io` | DONE, `packet.value` = `""` | DONE = przyjęty |
+| `daily_report.date`: 3 formaty, wzorzec z kropką | data ≠ zegar → ERROR 7 | `dd/MM/yyyy` w strefie klubu |
+| PATCH bez ciała; kod 401 dla „expired”/„not found” | 400; kod 4 | `Content-Length: 0`; rozróżniaj po HTTP 401 |
+| górna granica `timeout`, nieznana ścieżka | 30 s; 404 | `timeout` ≤ 1000 w pętli |
+| nazwa: schemat 60, protokół klasyczny dla Bono/Deon 40 | 60 | ≤ 40 |
+| przykład `done` bez `id` | `id` poza raportem dobowym | nie wymagaj `id` w odpowiedzi |
 
 ## Scenariusze S1–S7, których NoviAPI nie ma
 
 NoviAPI wysyła cały dokument (info.description „Ogólne informacje”) — w drukarce nie ma otwartej
-transakcji. Dlatego nie ma: S2 anulowania po pozycji z licznikiem anulowanych (anulowanie = `DELETE`
-rozkazu STORED/QUEUED, nic się nie drukuje), S4 „w trakcie pozycji” (odpowiednik: zerwanie po POST,
-przed PUT), S5 „transakcja zostaje po odmowie” i S6 odmowy pozycji w chwili jej dodania (odmowa
-przychodzi jako ERROR całego dokumentu). Brak sumy kontrolnej: S6 „zła suma” = uszkodzony JSON (400
-kod 7); „nieznany rozkaz” = nieznana ścieżka (404). Odpowiedniki sprawdza `src/noviapi/noviapi.test.ts`.
+transakcji. Nie ma więc: S2 anulowania po pozycji (anulowanie = `DELETE` rozkazu STORED/QUEUED), S4 „w
+trakcie pozycji” (odpowiednik: zerwanie po POST, przed PUT), S5 transakcji po odmowie i S6 odmowy
+pozycji w chwili dodania (odmowa przychodzi jako ERROR całego dokumentu). Odpowiednik złej sumy to
+uszkodzony JSON (400 kod 7), nieznanego rozkazu — nieznana ścieżka (404). Sprawdza je `noviapi.test.ts`.
 
 ## Emulator
 
 `bun start` (port 8888) albo `--noviapi-port N`. Awarie na stronie: brak papieru (dwa tryby), opóźniony
 druk, opóźnienie odpowiedzi, zerwanie po POST i po PUT, 500 (POST/PUT/GET), 507, cisza, unieważnienie
-tokena, restart. `bun test` porównuje schematy żądań emulatora z `specs/noviapi.json` i sprawdza każdą
-odpowiedź schematem odpowiedzi z dokumentu; bez pliku te testy są pominięte z podanym powodem.
+tokenów, restart, tryb szkoleniowy (`23#s`), wariant `DELETE /queue`, 409 kod 10 przy STORED, raport
+dobowy z menu (kasuje STORED) i zerowanie kolejki z menu (kasuje wszystko). Drugi POS:
+`startNoviapi({…, printer, server: 2})` — druga instancja serwera na tej samej drukarce (osobny token i
+limit, wspólna kolejka); z linii poleceń niedostępny. `bun test` porównuje schematy żądań emulatora
+z `specs/noviapi.json` i każdą odpowiedź ze schematem odpowiedzi (bez pliku — jawny skip).
+`reference-client.test.ts` przechodzi scenariusze S1–S15 audytu przez prawdziwe gniazdo.
 Nieemulowane: faktura, wydruk niefiskalny, EFT, grafika, tryb blokady, eDokument, zaliczki, kaucje,
-waluty, XML w `direct_io`.
+waluty, XML w `direct_io`, inne pakiety `#s` niż `23#s`.

@@ -1,6 +1,7 @@
 // Serwer HTTP emulatora NoviAPI na gołym gnieździe TCP (http.ts). Domyślny port drukarki
 // to 8888 („Port serwera 1”, info.description „Uruchomienie protokołu NoviApi”); stronę
-// i linię poleceń daje src/main.ts. Emulowany jest jeden serwer = jedno stanowisko POS.
+// i linię poleceń daje src/main.ts. Jeden listener = jeden serwer NoviAPI = jedno stanowisko
+// POS; drugi POS to drugi listener z tą samą drukarką i `server: 2` (osobny token, wspólna kolejka).
 import type { Emulator } from '../core/web.ts';
 import { RequestParser, serializeResponse } from './http.ts';
 import { Printer } from './printer.ts';
@@ -9,7 +10,7 @@ type Conn = { id: number; parser: RequestParser; chain: Promise<void>; closed: b
 
 export type Listener = Emulator & { printer: Printer };
 
-export function startNoviapi(opts: { host: string; port: number; printer?: Printer }): Listener {
+export function startNoviapi(opts: { host: string; port: number; printer?: Printer; server?: number }): Listener {
 	const printer = opts.printer ?? new Printer(() => new Date(), { host: opts.host, port: 0 });
 	let nextConn = 1;
 
@@ -33,7 +34,7 @@ export function startNoviapi(opts: { host: string; port: number; printer?: Print
 							socket.end();
 							return;
 						}
-						const reply = await printer.handle(item, conn.id);
+						const reply = await printer.handle(item, conn.id, opts.server ?? 1);
 						if (conn.closed) return;
 						if ('drop' in reply) return void socket.terminate();
 						if ('silent' in reply) return;
@@ -51,6 +52,6 @@ export function startNoviapi(opts: { host: string; port: number; printer?: Print
 			}
 		}
 	});
-	printer.info.port = tcp.port;
+	if (!opts.server || opts.server === 1) printer.info.port = tcp.port;
 	return { printer, port: tcp.port, stop: () => tcp.stop(true) };
 }

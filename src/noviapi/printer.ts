@@ -46,6 +46,15 @@ export type Faults = {
 	error500: 'off' | 'post' | 'put' | 'get';
 	noSpace: boolean;
 	offline: boolean;
+	/** Tryb szkoleniowy (pole „Fiskalizacja” = 0 w odpowiedzi `23#s`, PDF 1.13 s. 14–15 i 19). */
+	training: boolean;
+	/**
+	 * wybór: DELETE /api/v1/queue — opis mówi „nieprzetworzone”, odpowiedź 200 „niepotwierdzone”
+	 * (dokument sam sobie przeczy). `unconfirmed` kasuje STORED, `unprocessed` też QUEUED.
+	 */
+	queueDelete: 'unconfirmed' | 'unprocessed';
+	/** wybór: czy 409 kod 10 na POST raportu dobowego liczy też niepotwierdzone (STORED). */
+	dailyCountsStored: boolean;
 };
 
 export const NO_FAULTS: Faults = {
@@ -57,7 +66,10 @@ export const NO_FAULTS: Faults = {
 	dropAfterPut: false,
 	error500: 'off',
 	noSpace: false,
-	offline: false
+	offline: false,
+	training: false,
+	queueDelete: 'unconfirmed',
+	dailyCountsStored: true
 };
 
 /** Odpowiedź dla gniazda: HTTP, zerwanie bez odpowiedzi albo cisza. */
@@ -66,6 +78,8 @@ export type Reply = { status: number; json?: unknown } | { drop: true } | { sile
 type ErrorBody = { code: number; description: string };
 type Rec = {
 	id: string;
+	/** Serwer NoviAPI (stanowisko POS, port 8888 + n − 1), który przyjął rozkaz. */
+	server: number;
 	kind: Kind;
 	status: RecordStatus;
 	body: any;
@@ -196,8 +210,9 @@ export class Printer implements Device {
 	startedAt = '';
 	sleep: (ms: number) => Promise<void> = (ms) => Bun.sleep(ms);
 	private db = new Map<string, Rec>();
-	private token: { value: string; exp: number } | null = null;
-	private tokenGets: number[] = [];
+	/** Token i pobrania liczone osobno dla każdego serwera („Dla każdego z POS”, „Ograniczenia”). */
+	private tokens = new Map<number, { value: string; exp: number }>();
+	private tokenGets = new Map<number, number[]>();
 	private secret = randomBytes(32);
 	private config = new Map<number, string>();
 	private products = new Map<string, { rate: number; lowered: boolean }>();
@@ -235,8 +250,8 @@ export class Printer implements Device {
 		this.printNo = 0;
 		this.jpkid = 0;
 		this.db.clear();
-		this.token = null;
-		this.tokenGets = [];
+		this.tokens.clear();
+		this.tokenGets.clear();
 		this.config.clear();
 		this.products.clear();
 		this.tape_.clear();
@@ -252,7 +267,7 @@ export class Printer implements Device {
 	 * przerwany w trakcie wykonania dostaje UNKNOWN i niczego nie drukuje.
 	 */
 	restart() {
-		this.token = null;
+		this.tokens.clear();
 		for (const r of this.db.values()) if (r.status === 'PENDING') r.status = 'UNKNOWN';
 		this.changed();
 		this.log(0, 'info', 'Restart drukarki: token skasowany, przerwany rozkaz → UNKNOWN.');
@@ -268,6 +283,7 @@ export class Printer implements Device {
 		const next = { ...this.faults, ...input };
 		if (!['error', 'wait'].includes(next.noPaperMode)) throw new Error('Brak papieru: error albo wait.');
 		if (!['off', 'post', 'put', 'get'].includes(next.error500)) throw new Error('Błąd 500: off, post, put albo get.');
+		if (!['unconfirmed', 'unprocessed'].includes(next.queueDelete)) throw new Error('DELETE /queue: unconfirmed albo unprocessed.');
 		for (const key of ['printDelaySeconds', 'responseDelaySeconds'] as const) {
 			if (!(next[key] >= 0 && next[key] <= 120)) throw new Error('Opóźnienie: 0–120 s.');
 		}
@@ -280,14 +296,17 @@ export class Printer implements Device {
 			dropAfterPut: !!next.dropAfterPut,
 			error500: next.error500,
 			noSpace: !!next.noSpace,
-			offline: !!next.offline
+			offline: !!next.offline,
+			training: !!next.training,
+			queueDelete: next.queueDelete,
+			dailyCountsStored: !!next.dailyCountsStored
 		};
 		this.log(0, 'info', `Awarie: ${JSON.stringify(this.faults)}`);
 		this.changed();
 	}
 
 	applySettings(body: Record<string, unknown>) {
-		const typed = pickTyped<Faults & { restart: boolean; expireToken: boolean }>(body, {
+		const typed = pickTyped<Faults & { restart: boolean; expireToken: boolean; menuDailyReport: boolean; menuQueueReset: boolean }>(body, {
 			noPaper: 'boolean',
 			noPaperMode: 'string',
 			printDelaySeconds: 'number',
@@ -297,16 +316,43 @@ export class Printer implements Device {
 			error500: 'string',
 			noSpace: 'boolean',
 			offline: 'boolean',
+			training: 'boolean',
+			queueDelete: 'string',
+			dailyCountsStored: 'boolean',
 			restart: 'boolean',
-			expireToken: 'boolean'
+			expireToken: 'boolean',
+			menuDailyReport: 'boolean',
+			menuQueueReset: 'boolean'
 		});
-		const { restart, expireToken, ...faults } = typed;
+		const { restart, expireToken, menuDailyReport, menuQueueReset, ...faults } = typed;
 		this.setFaults(faults);
-		if (expireToken && this.token) {
-			this.token.exp = this.now().getTime() - 1000;
-			this.log(0, 'info', 'Token unieważniony (termin minął).');
+		if (expireToken) {
+			for (const t of this.tokens.values()) t.exp = this.now().getTime() - 1000;
+			this.log(0, 'info', 'Tokeny unieważnione (termin minął).');
 		}
 		if (restart) this.restart();
+		if (menuDailyReport) this.menuDailyReport();
+		if (menuQueueReset) this.menuQueueReset();
+	}
+
+	/**
+	 * Raport dobowy z menu drukarki, wymuszony mimo ostrzeżenia. info.description „Ograniczenia”:
+	 * drukarka „umożliwia wymuszenie raportu i kasuje niepotwierdzone rozkazy” — rozkaz STORED
+	 * znika (następny PUT/GET dostaje 404). Błąd wykonania (data, drugi zerowy) tylko w dzienniku.
+	 */
+	menuDailyReport() {
+		const now = this.now();
+		const date = `${pad2(now.getDate())}/${pad2(now.getMonth() + 1)}/${now.getFullYear()}`;
+		const rec: Rec = { id: 'menu', server: 0, kind: 'daily_report', status: 'PENDING', body: { daily_report: { date } }, reportsBefore: this.dailyReports.length, lastSent: null };
+		this.execute(rec);
+		this.changed();
+	}
+
+	/** Menu [9 ZERUJ NOVIAPI]/[1 ZERUJ KOLEJKĘ NOVIAPI] („Ograniczenia”): kasuje każdy rozkaz z bazy. */
+	menuQueueReset() {
+		this.db.clear();
+		this.changed();
+		this.log(0, 'info', 'Kolejka NoviAPI wyzerowana z menu — baza rozkazów pusta.');
 	}
 
 	press(key: string) {
@@ -315,7 +361,8 @@ export class Printer implements Device {
 
 	view(): DeviceView {
 		const count = (s: RecordStatus) => [...this.db.values()].filter((r) => r.status === s).length;
-		const token = this.token ? (this.token.exp > this.now().getTime() ? `ważny do ${isoSeconds(this.token.exp)}` : 'po terminie') : 'brak';
+		const t1 = this.tokens.get(1);
+		const token = t1 ? (t1.exp > this.now().getTime() ? `ważny do ${isoSeconds(t1.exp)}` : 'po terminie') : 'brak';
 		return {
 			id: this.id,
 			title: this.title,
@@ -323,11 +370,11 @@ export class Printer implements Device {
 			startedAt: this.startedAt,
 			counters:
 				`Paragony: ${this.receiptNo} · wydruki: ${this.printNo} · ostatni JPKID: ${this.jpkid} · raporty dobowe: ${this.dailyReports.length}` +
-				` · kolejka STORED ${count('STORED')} / QUEUED ${count('QUEUED')} / PENDING ${count('PENDING')} · token: ${token}`,
+				` · kolejka STORED ${count('STORED')} / QUEUED ${count('QUEUED')} / PENDING ${count('PENDING')} · token serwera 1: ${token}`,
 			vat: this.vat.map(vatLabel),
 			controls: NOVIAPI_CONTROLS,
-			values: { ...this.faults, restart: false, expireToken: false },
-			faultDefaults: { ...NO_FAULTS, restart: false, expireToken: false },
+			values: { ...this.faults, restart: false, expireToken: false, menuDailyReport: false, menuQueueReset: false },
+			faultDefaults: { ...NO_FAULTS, restart: false, expireToken: false, menuDailyReport: false, menuQueueReset: false },
 			resetHint:
 				'Reset = nowa drukarka: czyści bazę rozkazów NoviAPI, token, liczniki, raporty i taśmę; stawki A 23 / B 8 / C 5 / D 0 / G zw. Restart (zasilanie) jest w awariach: kasuje tylko token, baza rozkazów zostaje.',
 			keys: [],
@@ -340,20 +387,20 @@ export class Printer implements Device {
 	// ─── HTTP ───────────────────────────────────────────────────────────────
 
 	/** Jedno żądanie HTTP → odpowiedź. Opóźnienie odpowiedzi działa na każde żądanie. */
-	async handle(req: HttpRequest, conn: number): Promise<Reply> {
+	async handle(req: HttpRequest, conn: number, server = 1): Promise<Reply> {
 		const text = new TextDecoder().decode(req.body);
 		this.log(conn, 'rx', `${req.method} ${req.path}${req.query.size ? `?${req.query}` : ''}${text ? ` ${text.slice(0, 400)}` : ''}`);
 		if (this.faults.offline) {
 			this.log(conn, 'info', 'Awaria „nie odpowiada”: cisza.');
 			return { silent: true };
 		}
-		const reply = await this.route(req, text, conn);
+		const reply = await this.route(req, text, conn, server);
 		if (this.faults.responseDelaySeconds) await this.sleep(this.faults.responseDelaySeconds * 1000);
 		if ('status' in reply) this.log(conn, 'tx', `${reply.status}${reply.json === undefined ? '' : ` ${JSON.stringify(reply.json).slice(0, 400)}`}`);
 		return reply;
 	}
 
-	private async route(req: HttpRequest, text: string, conn: number): Promise<Reply> {
+	private async route(req: HttpRequest, text: string, conn: number, srv: number): Promise<Reply> {
 		const parts = req.path.split('/').filter(Boolean);
 		if (parts[0] !== 'api' || parts[1] !== 'v1') return this.notFound(conn, req);
 		const [name, id] = parts.slice(2);
@@ -361,23 +408,26 @@ export class Printer implements Device {
 		// GET /api/v1: „Jeśli komunikacja jest poprawna to w odpowiedzi drukarka zwróci status 200 OK”.
 		// wybór: puste ciało — dokument go nie opisuje.
 		if (name === undefined && m === 'GET') return { status: 200 };
-		if (name === 'token' && id === undefined && m === 'GET') return this.newToken(conn);
-		if (name === 'token' && id === undefined && m === 'PATCH') return this.refreshToken(req, conn);
+		if (name === 'token' && id === undefined && m === 'GET') return this.newToken(conn, srv);
+		if (name === 'token' && id === undefined && m === 'PATCH') return this.refreshToken(req, conn, srv);
 		if (name === 'queue' && id === undefined && (m === 'GET' || m === 'DELETE')) {
-			const denied = this.authorize(req, conn);
+			const denied = this.authorize(req, conn, srv);
 			if (denied) return denied;
+			// wybór: kolejka wspólna dla wszystkich serwerów (dokument milczy; „Ogólne informacje”
+			// mówią o kilku stanowiskach POS przy jednej drukarce).
 			if (m === 'GET') return { status: 200, json: { requests_in_queue: [...this.db.values()].filter((r) => ACTIVE.includes(r.status)).length } };
-			// DELETE /api/v1/queue: „Poprawnie usunięto niepotwierdzone żądania z kolejki”.
-			for (const r of [...this.db.values()]) if (r.status === 'STORED') this.db.delete(r.id);
+			// DELETE /api/v1/queue: opis „nieprzetworzone”, odpowiedź „niepotwierdzone” — oba warianty.
+			const gone: RecordStatus[] = this.faults.queueDelete === 'unprocessed' ? ['STORED', 'QUEUED'] : ['STORED'];
+			for (const r of [...this.db.values()]) if (gone.includes(r.status)) this.db.delete(r.id);
 			this.changed();
 			return { status: 200, json: { status: 'DELETED' } };
 		}
 		if (!(name in REQUEST_SCHEMAS) || parts.length > 4) return this.notFound(conn, req);
 		const kind = name as Kind;
-		if (id === undefined) return m === 'POST' ? this.post(kind, req, text, conn) : this.notFound(conn, req);
-		if (m === 'PUT') return this.put(kind, id, req, conn);
-		if (m === 'GET') return this.get(kind, id, req, conn);
-		if (m === 'DELETE') return this.remove(kind, id, req, conn);
+		if (id === undefined) return m === 'POST' ? this.post(kind, req, text, conn, srv) : this.notFound(conn, req);
+		if (m === 'PUT') return this.put(kind, id, req, conn, srv);
+		if (m === 'GET') return this.get(kind, id, req, conn, srv);
+		if (m === 'DELETE') return this.remove(kind, id, req, conn, srv);
 		return this.notFound(conn, req);
 	}
 
@@ -393,55 +443,58 @@ export class Printer implements Device {
 
 	// ─── Token (GET/PATCH /api/v1/token, components.securitySchemes.bearerAuth) ──
 
-	private issue(conn: number) {
+	private issue(conn: number, srv: number) {
 		const exp = this.now().getTime() + TOKEN_MINUTES * 60_000;
 		const jti = randomBytes(16).toString('hex');
 		// bearerAuth: nagłówek typ JWT / alg HS256; ładunek iss (numer unikatowy), sub NoviApi, exp (UTC), jti.
 		const head = `${b64url(JSON.stringify({ typ: 'JWT', alg: 'HS256' }))}.${b64url(JSON.stringify({ iss: UNIQUE, sub: 'NoviApi', exp: isoSeconds(exp), jti }))}`;
 		const value = `${head}.${createHmac('sha256', this.secret).update(head).digest('base64url')}`;
-		this.token = { value, exp };
-		this.log(conn, 'info', `Nowy token (jti ${jti}), ważny do ${isoSeconds(exp)}.`);
+		this.tokens.set(srv, { value, exp });
+		this.log(conn, 'info', `Nowy token serwera ${srv} (jti ${jti}), ważny do ${isoSeconds(exp)}.`);
 		// schemat token-2: token, expiration_date ('yyyy-MM-ddThh:mm:ssZ').
 		return { status: 200, json: { expiration_date: isoSeconds(exp), token: value } };
 	}
 
-	private newToken(conn: number): Reply {
+	private newToken(conn: number, srv: number): Reply {
 		const now = this.now().getTime();
-		this.tokenGets = this.tokenGets.filter((t) => t > now - TOKEN_WINDOW_MS);
-		if (this.tokenGets.length >= TOKEN_LIMIT) {
+		const gets = (this.tokenGets.get(srv) ?? []).filter((t) => t > now - TOKEN_WINDOW_MS);
+		this.tokenGets.set(srv, gets);
+		if (gets.length >= TOKEN_LIMIT) {
 			// „Próba pobrania większej ilości tokenów w danym czasie skutkuje skasowaniem aktualnego tokena.”
-			this.token = null;
+			this.tokens.delete(srv);
 			this.log(conn, 'info', 'Za dużo pobrań tokena: 429, aktualny token skasowany.');
 			// wybór: allowed_refresh_date = chwila, w której najstarsze pobranie wypada z okna.
-			return { status: 429, json: { exception: { allowed_refresh_date: isoSeconds(this.tokenGets[0] + TOKEN_WINDOW_MS), code: X.tooMany, description: 'Too many token requests' } } };
+			return { status: 429, json: { exception: { allowed_refresh_date: isoSeconds(gets[0] + TOKEN_WINDOW_MS), code: X.tooMany, description: 'Too many token requests' } } };
 		}
-		this.tokenGets.push(now);
-		return this.issue(conn);
+		gets.push(now);
+		return this.issue(conn, srv);
 	}
 
 	/**
 	 * PATCH /api/v1/token: w nagłówku „ostatnio wygenerowany token (może być po upływie
 	 * terminu ważności)”, ciało wymagane, „może być puste”; nie liczy się do limitu pobrań.
 	 */
-	private refreshToken(req: HttpRequest, conn: number): Reply {
+	private refreshToken(req: HttpRequest, conn: number, srv: number): Reply {
 		if (!req.hasLength) {
 			// wybór: dokument nie mówi, co się dzieje bez ciała; emulator odsyła 400 jak błąd JSON.
 			this.log(conn, 'info', 'PATCH /token bez ciała (brak Content-Length) — dokument wymaga ciała.');
 			return { status: 400, json: { exception: { code: X.parse, description: 'JSON Parse Error' } } };
 		}
 		const given = bearer(req);
-		if (!this.token) return tokenError('Token not found');
-		if (given !== this.token.value) return tokenError('Token incorrect');
-		return this.issue(conn);
+		const token = this.tokens.get(srv);
+		if (!token) return tokenError('Token not found');
+		if (given !== token.value) return tokenError('Token incorrect');
+		return this.issue(conn, srv);
 	}
 
 	/** null = przepuszczony; inaczej 401 (schemat `token`). */
-	private authorize(req: HttpRequest, conn: number): Reply | null {
+	private authorize(req: HttpRequest, conn: number, srv: number): Reply | null {
 		const given = bearer(req);
+		const token = this.tokens.get(srv);
 		let reason: string | null = null;
-		if (!this.token) reason = 'Token not found';
-		else if (given !== this.token.value) reason = 'Token incorrect';
-		else if (this.now().getTime() >= this.token.exp) reason = 'Token expired';
+		if (!token) reason = 'Token not found';
+		else if (given !== token.value) reason = 'Token incorrect';
+		else if (this.now().getTime() >= token.exp) reason = 'Token expired';
 		if (!reason) return null;
 		this.log(conn, 'info', `401 ${reason}.`);
 		return tokenError(reason);
@@ -459,8 +512,8 @@ export class Printer implements Device {
 		return daily ? { status: 409, json: { daily_report_id: daily.id, exception: X.waitingDaily } } : null;
 	}
 
-	private post(kind: Kind, req: HttpRequest, text: string, conn: number): Reply {
-		const denied = this.authorize(req, conn);
+	private post(kind: Kind, req: HttpRequest, text: string, conn: number, srv: number): Reply {
+		const denied = this.authorize(req, conn, srv);
 		if (denied) return denied;
 		if (this.faults.error500 === 'post') return { status: 500, json: { exception: X.internal } };
 		if (this.faults.noSpace) return { status: 507, json: { exception: X.noSpace } };
@@ -476,14 +529,15 @@ export class Printer implements Device {
 		if (errors.length) return { status: 400, json: { exception: { code: X.validation, description: 'JSON Validation Error', errors } } };
 		if (kind === 'daily_report') {
 			// POST /api/v1/daily_report 409: „W kolejce są rozkazy, które muszą zostać wykonane
-			// przed wykonaniem raportu.” wybór: liczą się STORED, QUEUED i PENDING.
-			if (this.active().length) return { status: 409, json: { exception: X.storedInQueue } };
+			// przed wykonaniem raportu.” wybór: liczą się QUEUED i PENDING, a STORED — w zależności od
+			// ustawienia `dailyCountsStored` (domyślnie tak).
+			if (this.active().some((r) => r.status !== 'STORED' || this.faults.dailyCountsStored)) return { status: 409, json: { exception: X.storedInQueue } };
 		} else {
 			const busy = this.waitingDaily();
 			if (busy) return busy;
 		}
 		const id = randomBytes(16).toString('hex'); // created.request.id: 32 znaki
-		this.db.set(id, { id, kind, status: 'STORED', body, reportsBefore: this.dailyReports.length, lastSent: null });
+		this.db.set(id, { id, server: srv, kind, status: 'STORED', body, reportsBefore: this.dailyReports.length, lastSent: null });
 		this.changed();
 		if (this.faults.dropAfterPost) {
 			this.log(conn, 'info', `Awaria: zerwanie po POST (rozkaz ${id} zapisany jako STORED).`);
@@ -497,8 +551,8 @@ export class Printer implements Device {
 		return r && r.kind === kind ? r : null;
 	}
 
-	private put(kind: Kind, id: string, req: HttpRequest, conn: number): Reply {
-		const denied = this.authorize(req, conn);
+	private put(kind: Kind, id: string, req: HttpRequest, conn: number, srv: number): Reply {
+		const denied = this.authorize(req, conn, srv);
 		if (denied) return denied;
 		const rec = this.find(kind, id);
 		if (!rec) return { status: 404, json: { exception: X.notFound } };
@@ -507,8 +561,8 @@ export class Printer implements Device {
 		if (rec.status === 'STORED') {
 			// 403: „jednocześnie dla konkretnego serwera może być potwierdzony wyłącznie jeden
 			// rozkaz”; schemat multiple_access_denied: „Token jest kasowany”.
-			if (this.active().some((r) => r.status !== 'STORED')) {
-				this.token = null;
+			if (this.active().some((r) => r.status !== 'STORED' && r.server === srv)) {
+				this.tokens.delete(srv);
 				this.log(conn, 'info', '403 wielodostęp: inny rozkaz potwierdzony i niewykonany — token skasowany.');
 				return { status: 403, json: { exception: X.multipleAccess } };
 			}
@@ -530,8 +584,8 @@ export class Printer implements Device {
 		return { status: 200, json: { request: { id, status: 'CONFIRMED' } } };
 	}
 
-	private async get(kind: Kind, id: string, req: HttpRequest, conn: number): Promise<Reply> {
-		const denied = this.authorize(req, conn);
+	private async get(kind: Kind, id: string, req: HttpRequest, conn: number, srv: number): Promise<Reply> {
+		const denied = this.authorize(req, conn, srv);
 		if (denied) return denied;
 		let rec = this.find(kind, id);
 		if (!rec) return { status: 404, json: { exception: X.notFound } };
@@ -548,8 +602,8 @@ export class Printer implements Device {
 		return { status: 200, json: this.statusBody(rec) };
 	}
 
-	private remove(kind: Kind, id: string, req: HttpRequest, conn: number): Reply {
-		const denied = this.authorize(req, conn);
+	private remove(kind: Kind, id: string, req: HttpRequest, conn: number, srv: number): Reply {
+		const denied = this.authorize(req, conn, srv);
 		if (denied) return denied;
 		const rec = this.find(kind, id);
 		if (!rec) return { status: 404, json: { exception: X.notFound } };
@@ -860,8 +914,9 @@ export class Printer implements Device {
 
 	/**
 	 * direct_io: pakiet protokołu NOVITUS „łącznie z sumą kontrolną i znacznikami otwarcia
-	 * i zamknięcia” w base64 (nov_cmd.base64). Emulator zna dwa: `#v` (przykład `novitus`
-	 * w dokumencie) i `#o` (raport okresowy/miesięczny, s. 135–136 protokołu klasycznego).
+	 * i zamknięcia” w base64 (nov_cmd.base64). Emulator zna trzy: `#v` (przykład `novitus`
+	 * w dokumencie), `23#s` (informacje kasowe, s. 13–19 protokołu klasycznego) i `#o`
+	 * (raport okresowy/miesięczny, s. 135–136).
 	 * wybór: odpowiedź `packet.value` to bajty odpowiedzi rozkazu; `#o` jej nie ma, więc "".
 	 */
 	private directIo(rec: Rec) {
@@ -877,6 +932,10 @@ export class Printer implements Device {
 		const packet = (value: Uint8Array) => ({ packet: { protocol: 'NOVITUS', value: Buffer.from(value).toString('base64') } });
 		if (cmd?.mnemonic === '#v' && !cmd.params.length) {
 			rec.response = packet(sequence(`1#R${DEVICE_NAME}/${VERSION}`, false)); // `1#R` typ `/` wersja (s. 20)
+			return;
+		}
+		if (cmd?.mnemonic === '#s' && cmd.params.length === 1 && cmd.params[0] === '23' && !cmd.rest.length) {
+			rec.response = packet(sequence(this.cashInfo(), true));
 			return;
 		}
 		if (cmd?.mnemonic !== '#o') throw new Fail(NOT_EMULATED, `Emulator: rozkaz ${cmd?.mnemonic ?? '?'} w direct_io nie jest emulowany`);
@@ -907,6 +966,19 @@ export class Printer implements Device {
 			...receiptCounters(sum)
 		]);
 		rec.response = packet(new Uint8Array(0));
+	}
+
+	/**
+	 * Odpowiedź `2#X` na `23#s` (s. 14–15, opis pól s. 19): ostatni błąd; fiskalizacja (0 szkoleniowy, 1 fiskalny);
+	 * transakcja; transakcja OK; 1; zerowania; data ostatniego zapisu do pamięci fiskalnej; PTU A–G
+	 * (zwolniona 98.99, nieużywana 99.99); paragony; totalizery A–G od raportu dobowego; opakowania;
+	 * numer unikatowy; bajt kontrolny. wybór: zerowań 0, data = ostatni raport albo dziś.
+	 */
+	private cashInfo(): string {
+		const last = this.dailyReports.at(-1)?.date ?? fmtDate(this.now());
+		const [y, m, d] = last.split('-').map(Number);
+		const ptu = this.vat.map((v) => (v === EXEMPT ? '98.99' : v === INACTIVE ? '99.99' : zloty(v)));
+		return `2#X0;${this.faults.training ? 0 : 1};0;1;1;0;${y % 100};${m};${d}/${ptu.join('/')}/${this.receiptNo}/${this.totals.gross.map(zloty).join('/')}/0.00/${UNIQUE}`;
 	}
 
 	/**
@@ -985,6 +1057,20 @@ const NOVIAPI_CONTROLS: Control[] = [
 	},
 	{ key: 'noSpace', label: 'Brak miejsca w pamięci chronionej (507 na POST)', type: 'checkbox', group: 'fault' },
 	{ key: 'offline', label: 'Nie odpowiada (połączenie przyjęte, cisza)', type: 'checkbox', group: 'fault' },
+	{ key: 'training', label: 'Tryb szkoleniowy (23#s: Fiskalizacja = 0)', type: 'checkbox', group: 'fault' },
+	{
+		key: 'queueDelete',
+		label: 'DELETE /api/v1/queue (dokument sobie przeczy — oba warianty)',
+		type: 'select',
+		group: 'setting',
+		options: [
+			['unconfirmed', 'kasuje niepotwierdzone (STORED)'],
+			['unprocessed', 'kasuje nieprzetworzone (STORED i QUEUED, także cudze)']
+		]
+	},
+	{ key: 'dailyCountsStored', label: 'POST raportu dobowego: 409 kod 10 także przy STORED', type: 'checkbox', group: 'setting' },
+	{ key: 'menuDailyReport', label: 'Raport dobowy z menu, wymuszony (kasuje niepotwierdzone)', type: 'checkbox', group: 'fault' },
+	{ key: 'menuQueueReset', label: 'Zeruj kolejkę NoviAPI z menu (kasuje każdy rozkaz)', type: 'checkbox', group: 'fault' },
 	{ key: 'expireToken', label: 'Unieważnij token teraz (termin minął)', type: 'checkbox', group: 'fault' },
 	{ key: 'restart', label: 'Restart drukarki (token pusty, baza rozkazów zostaje)', type: 'checkbox', group: 'fault' }
 ];
