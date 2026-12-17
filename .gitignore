@@ -1,0 +1,5 @@
+node_modules/
+.DS_Store
+# Dokumenty producentow: tylko lokalnie, adresy w README
+specs/*
+!specs/README.md
