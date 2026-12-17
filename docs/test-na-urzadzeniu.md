@@ -58,9 +58,10 @@ informacja — opisz go dokładnie (zdjęcie wydruku, komunikat na ekranie, godz
 - [ ] Wyjmij papier tuż przed zatwierdzeniem. **Powinno:** komunikat; po włożeniu papieru
       paragon kończy się raz. Zapisz, czy drukarka sama anulowała paragon.
 - [ ] **ELZAB (drukarki online):** brak papieru przy dodawaniu pozycji albo przy zatwierdzeniu
-      **sam anuluje paragon** (wydruk z napisem o anulowaniu, jeśli było co drukować). Po włożeniu
-      papieru program wystawia paragon od nowa. **Powinno:** dokładnie jeden wydrukowany paragon
-      i jeden anulowany; nic nie „dokańcza się” samo.
+      **sam anuluje paragon** (wydruk z napisem o anulowaniu, jeśli było co drukować). Program
+      wystawia paragon od nowa tylko wtedy, gdy sam ustalił „nie wyszedł”. **Powinno:** dokładnie
+      jeden wydrukowany paragon i jeden anulowany. Gdy papier skończy się w trakcie wydruku
+      zamkniętego paragonu, program pokazuje „do sprawdzenia ręcznie” i niczego nie powtarza.
 
 ## S6 — odmowy
 

@@ -535,3 +535,147 @@ describe('gniazdo TCP, SL i strona', () => {
 		}
 	});
 });
+
+describe('runda 2: odczyty z audytu (s. 30, 34, 73, 84, 113–115, 154–155, 172)', () => {
+	test('s. 113–114, 30, 51: XHR w — strona kodowa transmisji; s. 34: XHR n — subpole C = długość linii 64 (s. 8); jedno pole naraz', async () => {
+		const h = harness();
+		expect(await h.cmd('XHR|w')).toEqual(['|wACP1250']);
+		h.p.setFaults({ codePage: 'mazovia' });
+		expect(await h.cmd('XHR|w')).toEqual(['|wAMAZOVIA']);
+		expect((await h.cmd('XHR|n'))[0].split('^')).toContain('C64');
+		expect(await h.cmd('XHR')).toEqual(['2']);
+		expect(await h.cmd('XHR|w|n')).toEqual(['14']); // s. 114: pola się wykluczają
+		expect(await h.cmd('XHR|a')).toEqual(['3|a']); // wybór: pole spoza emulowanych
+	});
+
+	test('s. 114–115: XTR — nazwa, numer modelu, wersja, grupa FP, podgrupa; s. 7: drukarka przyjmuje swój numer modelu i podgrupę', async () => {
+		const h = harness();
+		const [r] = await h.cmd('XTR');
+		const f = r.split('|').slice(1);
+		expect(f.map((x) => x[0])).toEqual([...'BCDEFGHIJKLM']);
+		expect(f).toContain('GFP');
+		const model = f.find((x) => x.startsWith('C'))!.slice(1);
+		const sub = f.find((x) => x.startsWith('H'))!.slice(1);
+		for (const receiver of [model, sub]) expect((await h.send(buildFrame(`9\x1d${receiver}`, ascii('SER')))).map((x) => x.head)).toEqual(['9|SA|1|1|NDT']);
+	});
+
+	test('s. 172, 154–155: YiR A1 — usługa protokół STX, port, host, tryb serwera, bez szyfrowania; inne interfejsy bez usługi; B domyślnie 1', async () => {
+		const h = harness();
+		h.p.info = { host: '127.0.0.1', port: 9200 };
+		expect(await h.cmd('YiR|A1')).toEqual(['|A1|B1|DASTX^B9200^C127.0.0.1^D1^E0']);
+		h.p.setFaults({ clientMode: true, encryption: true });
+		expect(await h.cmd('YiR|A1|B1')).toEqual(['|A1|B1|DASTX^B9200^C127.0.0.1^D0^E1']);
+		expect(await h.cmd('YiR|A4')).toEqual(['|A4|B1|C']);
+		expect(await h.cmd('YiR|A5')).toEqual(['12|A']);
+		expect(await h.cmd('YiR')).toEqual(['2|A']);
+	});
+
+	test('s. 84, 12–13: SAR C1 — kwoty paragonów od raportu dobowego (brutto, netto, podatek per stawka, D podatek, E brutto); C5 anulowane; C4 poza online', async () => {
+		const h = harness();
+		await sell(h, '12,30');
+		const [c1] = await h.cmd('SAR|C1');
+		const d = c1.split('|')[2].slice(1).split('^');
+		expect(c1.split('|')[1]).toBe('C1');
+		expect(d[0]).toBe('AA12,30~B0,00~C0,00~D0,00~E0,00~F0,00~G0,00');
+		expect(d.slice(3)).toEqual(['D2,30', 'E12,30']);
+		await h.cmd('LOR');
+		await h.cmd('LIT|GAX^BB^C1^D5,00^E5,00');
+		expect((await h.cmd('SAR|C3'))[0]).toContain('E5,00');
+		await h.cmd('LCL|RB');
+		expect(await h.cmd('SAR|C5')).toEqual(['|C5|DE5,00']);
+		expect(await h.cmd('SAR|C4')).toEqual(['12|C']);
+		await h.cmd('RRP|I1|J1');
+		expect((await h.cmd('SAR|C1'))[0]).toContain('E0,00');
+	});
+
+	test('s. 73–74: LNP — NIP nabywcy (A) i linia dodatkowa (B) na paragonie; bez paragonu 449; A za długie 6', async () => {
+		const h = harness();
+		expect(await h.cmd('LNP|OA5260250995')).toEqual(['449']);
+		await h.cmd('LOR');
+		expect(await h.cmd(`LNP|OA${'1'.repeat(65)}`)).toEqual(['6|OA']);
+		expect(await h.cmd('LNP|OA526-025-09-95^BFIRMA')).toEqual(['']);
+		await h.cmd('LIT|GAMleko^BA^C1^D3,49^E3,49');
+		await h.cmd('LCL|RA3,49');
+		const lines = h.p.tape.at(-1)!.lines;
+		expect(lines).toContain(lr('NIP NABYWCY', '526-025-09-95'));
+		expect(lines).toContain('FIRMA');
+	});
+});
+
+describe('runda 2: awarie z audytu (S1–S6, S10)', () => {
+	const bits = async (h: H, pkg: number) => BigInt(`0x${(await h.cmd(`ySR|R${pkg}`))[0].split('^B')[1]}`);
+	const on = (v: bigint, n: number) => Number((v >> BigInt(n)) & 1n);
+
+	test('S5 — s. 163, błędy s. 4: papier kończy się w trakcie wydruku — 711, paragon w pamięci, zestaw 3 bit 3; LCP (s. 80) dokańcza po wymianie papieru', async () => {
+		const h = harness();
+		h.p.setFaults({ paperOutDuringPrint: true });
+		await h.cmd('LOR');
+		await h.cmd('LIT|GAMleko^BA^C1^D3,49^E3,49');
+		expect(await h.cmd('LCL|RA3,49')).toEqual(['711']);
+		expect(await h.cmd('SER')).toEqual(['|J1']);
+		expect([on(await bits(h, 3), 3), on(await bits(h, 3), 1), on(await bits(h, 2), 74)]).toEqual([1, 1, 1]);
+		expect(await h.cmd('LCP')).toEqual(['710']);
+		h.p.setFaults({ paperOutDuringPrint: false, noPaper: false });
+		expect(await h.cmd('LCP')).toEqual(['']);
+		expect(on(await bits(h, 3), 3)).toBe(0);
+	});
+
+	test('S10 — s. 162: tryb szkoleniowy = bit 3 zestawu 2', async () => {
+		const h = harness();
+		expect(on(await bits(h, 2), 3)).toBe(0);
+		h.p.setFaults({ training: true });
+		expect(on(await bits(h, 2), 3)).toBe(1);
+	});
+
+	test('S3: papier kończy się przy LCL (paragon anulowany, 710), potem cudzy paragon na tę samą kwotę; S4: anulowany zajmuje numer', async () => {
+		const h = harness();
+		h.p.setFaults({ paperOutOn: 'LCL', foreignReceipt: true });
+		await h.cmd('LOR');
+		await h.cmd('LIT|GAMleko^BA^C1^D3,49^E3,49');
+		expect(await h.cmd('LCL|RA3,49')).toEqual(['710']);
+		expect([h.p.totals.cancelledCount, h.p.totals.receipts, h.p.receiptNo, h.p.faults.noPaper]).toEqual([1, 1, 1, false]);
+		expect(h.p.tape.at(-1)!.lines.some((l) => l.startsWith('INNY INTERFEJS'))).toBe(true);
+		const k = harness();
+		k.p.setFaults({ paperOutOn: 'LIT', cancelTakesNumber: true });
+		await k.cmd('LOR');
+		await k.cmd('LIT|GAA^BA^C1^D1,00^E1,00'); // papier kończy się już przy pierwszej pozycji — pusty paragon
+		k.p.setFaults({ paperOutOn: '', noPaper: false });
+		await k.cmd('LOR');
+		await k.cmd('LIT|GAA^BA^C1^D1,00^E1,00');
+		await k.cmd('LCL|RB');
+		expect(await k.cmd('SER')).toEqual(['|J1']);
+	});
+
+	test('S2: raport dobowy z menu zaraz po paragonie — numer doby +1, SER od 0', async () => {
+		const h = harness();
+		h.p.setFaults({ dailyAfterCommit: true });
+		await sell(h);
+		expect(await h.cmd('SQR|A6')).toEqual(['|A6|B2']);
+		expect(await h.cmd('SER')).toEqual(['|J0']);
+	});
+
+	test('S6: przed każdą odpowiedzią jeszcze raz poprzednia odpowiedź połączenia (stary command_id)', async () => {
+		const h = harness();
+		h.p.setFaults({ staleReply: true });
+		await h.send(buildFrame('1', ascii('SER')));
+		const r = await h.send(buildFrame('2', ascii('RNR')));
+		expect(r.map((x) => [x.head.split('|')[0], x.data])).toEqual([
+			['1', '|J0'],
+			['2', '|A1']
+		]);
+	});
+
+	test('S1: LCL wstrzymany bez odpowiedzi; wykonany po odpowiedzi na rozkaz innego połączenia', async () => {
+		const h = harness();
+		h.p.setFaults({ lateCommit: true });
+		await h.cmd('LOR');
+		await h.cmd('LIT|GAMleko^BA^C1^D3,49^E3,49');
+		expect(await h.cmd('LCL|RA3,49')).toEqual([]);
+		expect(h.p.tx).not.toBeNull();
+		const other = new Session(2);
+		const r = await h.send(buildFrame('5', ascii(sep('ySR|R2'))), other, new ElzabStream());
+		expect((BigInt(`0x${r[0].data.split('^B')[1]}`) >> 68n) & 1n).toBe(1n); // odczyt sprzed zamknięcia
+		expect(h.p.tx).toBeNull();
+		expect(h.p.receiptNo).toBe(1);
+	});
+});

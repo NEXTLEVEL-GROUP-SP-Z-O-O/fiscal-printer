@@ -1,123 +1,170 @@
 # ELZAB (ElzabSTX, drukarki online) — rozkazy dla sterownika
 
-Źródła (lokalnie w `specs/`, poza repozytorium): `elzab-stx-podstawy.pdf` ed. 0.17 („p. s.”),
-`elzab-stx-drukarki.pdf` ed. 0.37 („s.” — dokument główny), `elzab-drukarki-online.pdf`
-(„online s.”), `elzab-stx-bledy-drukarki.pdf` („błędy s.”). Testu na prawdziwej drukarce nie
-będzie, więc sterownik polega **tylko** na tym, co dokument mówi wprost. Emulator `src/elzab`
-w miejscach, w których dokument milczy, wybiera (komentarz „wybór” w kodzie, lista niżej) —
-na tych wyborach sterownik nie może polegać. ElzabESC i kasy wirtualne są poza zakresem.
+Źródła (lokalnie w `specs/`, poza repo): `elzab-stx-podstawy.pdf` ed. 0.17 („p. s.”),
+`elzab-stx-drukarki.pdf` ed. 0.37 („s.”), `elzab-drukarki-online.pdf` („online s.”),
+`elzab-stx-bledy-drukarki.pdf` („błędy s.”). Testu na prawdziwej drukarce nie będzie: sterownik
+polega **tylko** na tym, co dokument mówi wprost. Macierz: [zgodnosc-elzab.md](zgodnosc-elzab.md).
+Wzór sterownika 1:1: `src/elzab/reference-client.ts` (testy: `reference-client.test.ts`).
+Wybory emulatora (komentarz „wybór” w kodzie) nie są gwarancją. Bez ElzabESC i kas wirtualnych.
 
 ## Ramka (p. s. 4–9)
 
-- `STX [nagłówek] FS [dane] CRC ETX`, ramka do 1024 bajtów, dane do 956 (p. s. 5, 8).
-- Nagłówek: `command_id GS receiver_status GS frame_no GS max_frame_no GS data_transformation`
-  `[GS direction GS sender]`; puste pola mają wartości domyślne (1, `ALL`, 1, 1, `NDT`), a sam
-  `command_id` to poprawny nagłówek (p. s. 7–8). W odpowiedzi drugie pole to status transmisji.
-- CRC: CRC-16/ARC (wielomian 0x8005 odbity, start 0, wartość kontrolna `123456789` → `BB3D`),
-  cztery znaki hex (p. s. 8). Zakres: od pierwszego znaku nagłówka do ostatniego znaku danych.
-- Dane: deskryptor rozkazu, potem pola `GS`, subpola `RS`, elementy `US`; każda część zaczyna się
-  jednoznakowym deskryptorem; kolejność pól dowolna, bez powtórzeń (s. 53–54). DP to przecinek (s. 7),
-  kwoty zawsze z dwiema cyframi po przecinku (`3,49`, s. 11), ilość do 5 miejsc (s. 9).
-- Strona kodowa transmisji: CP852, CP1250 albo MAZOVIA — ustawienie drukarki (s. 51).
-- Każdy rozkaz dostaje nowy `command_id` (zalecenie, p. s. 5); odpowiedź ma ten sam id (p. s. 7).
+- `STX [nagłówek] FS [dane] CRC ETX`, ramka do 1024 bajtów, dane do 956 (p. s. 5, 8); rozkaz = ramka.
+- Nagłówek: sam `command_id` (p. s. 7–8). Pole odbiorcy pomijane (= `ALL`). W odpowiedzi drugie
+  pole nagłówka to status transmisji, pusty = `SA`.
+- CRC-16/ARC (0x8005 odbity, start 0, `123456789` → `BB3D`), cztery znaki hex, starszy bajt
+  pierwszy (p. s. 8). Zakres: od pierwszego znaku nagłówka do ostatniego znaku danych, **z FS**
+  pomiędzy. Przykładu z sumą dokument nie ma; dowodem jest pierwsza odpowiedź: przy złej sumie
+  drukarka milczy (p. s. 8), więc odpowiedź na `ySR` potwierdza zakres. Bajty wzorcowe: macierz §6.
+- Dane: deskryptor rozkazu, pola `GS`, subpola `RS`, elementy `US`; kolejność pól dowolna
+  (s. 53–54). DP to przecinek (s. 7), kwota zawsze z dwiema cyframi po przecinku (s. 11).
+- Każdy rozkaz ma **nowy** `command_id`, rosnący także po restarcie (p. s. 5). Odpowiedź należy
+  do rozkazu o tym samym id (p. s. 7): **ramka z innym id albo złą sumą jest pomijana**. Po ciszy
+  połączenie jest otwierane od nowa — spóźniona odpowiedź nie trafi w następny rozkaz.
 
 ## Statusy transmisji (p. s. 5–9)
 
 | Status | Kiedy | Sterownik |
 |---|---|---|
-| `SA` | bez błędu; wynik rozkazu w danych | czyta `<error_desc>`: pusty albo `0` = wykonany (s. 23, 54) |
-| `SB` `SC` `SE` `SF` `SG` `SH` `SI` `SJ` `SK` `SM` `SN` | błąd ramki lub nagłówka | rozkaz **nie** wykonany — błąd sterownika, nie powtarzać bez poprawki |
-| `SL` | „chwilowo nie może zostać przyjęty” | rozkaz nie wykonany; odczekać i wysłać ponownie |
-| cisza | zła suma CRC, ramka nie do tej drukarki, ramka pusta (p. s. 5–6, 8) | wynik nieznany — sekcja niżej |
+| `SA` | bez błędu; wynik w danych | pusty `<error_desc>` albo `0` = wykonany (s. 23, 54) |
+| `SB` `SC` `SE`–`SK` `SM` `SN` | błąd ramki lub nagłówka | rozkaz nie wykonany — błąd sterownika |
+| `SL` | rozkaz w tej chwili nieprzyjęty | odczyty i pozycje: odczekać i wysłać z nowym id; `LCL\|RA`: rozstrzyganie |
+| cisza | zła suma, cudzy odbiorca, pusta ramka | wynik nieznany |
 
 ## Rozkazy, których używa sterownik
 
-| Rozkaz | Dane (`\|` = GS, `^` = RS, `~` = US) | Odpowiedź | Błędy | s. |
-|---|---|---|---|---|
-| możliwość paragonu | `LPC` | `\|B` kod (0 = można) | — | 56 |
-| otwarcie paragonu | `LOR` | — | 448 paragon już otwarty | 57 |
-| pozycja (jedna lub kilka) | `LIT\|GA`nazwa`^B`stawka A–G`^C`ilość`^D`cena`^E`wartość [`^IA1~C`procent albo `^IA1~B`kwota] | — | 449, 423 stawka nieużywana, 443 cena, 445 ilość, 464 + wartość urządzenia, 437, 435, 710 | 60–64, 22, 55 |
-| płatność | `LBP\|KA`nr 1–7`^B`nazwa`^C`kwota [`^D0` reszta] [`^X`rodzaj] | — | 449, 475 przy zamknięciu | 68–69, 32–33 |
-| zamknięcie | `LCL\|RA`suma | — | 449, 482 bez pozycji, 465 suma, 475 bilans, 710 | 79 |
-| anulowanie | `LCL\|RB` | — | 449 | 79 |
-| numer ostatniego paragonu | `SER` | `\|J`numer | — | 84 |
-| totalizery A–G | `STR` | `\|KA`kwota`^B`… | — | 85 |
-| liczniki dobowe | `SQR\|A1` (paragony), `A2` (anulowane), `A6` (nr raportu) | `\|A`rodzaj`\|B`wartość | — | 164 |
-| numer następnego raportu | `RNR` | `\|A`numer | — | 88 |
-| stawki | `FTR` | `\|AA23,00^B8,00^…^G=`; `=` zwolniona, `?` nieużywana | — | 102, 11–12 |
-| status online | `ySR\|R2`, `ySR\|R3` | `\|SA`n`^B`hex | — | 170, 156–163 |
-| ostatni błąd | `YLE` | `\|T`kod [`\|G`informacja] | — | 132–133 |
-| raport dobowy | `RRP\|I1\|J1` | — | — | 165, 153 |
-| raport miesięczny | `RPP\|E1\|FB`rrmm | — | 503 brak raportów, 507 miesiąc trwa | 166, 152–153 |
+| Rozkaz | Dane (`\|` GS, `^` RS, `~` US) | Odpowiedź | s. |
+|---|---|---|---|
+| status online | `ySR` (wszystkie zestawy) | `\|SA`n`^B`hex × 3 | 156–163, 170 |
+| usługa na sockecie | `YiR\|A1` | `\|A1\|B1\|DA`protokół`^B`port`^C`host`^D`tryb`^E`szyfr. | 172, 154–155 |
+| strona kodowa | `XHR\|w` | `\|wA`CP852 / CP1250 / MAZOVIA | 113–114, 30, 51 |
+| długość linii | `XHR\|n` | `\|nA…^C`długość linii`^…` | 113–114, 34 |
+| typ urządzenia | `XTR` | `\|B`nazwa`\|C`nr modelu`\|D…\|M…` (diagnostyka) | 114–115 |
+| stawki | `FTR` | `\|AA23,00^B8,00^…^G=`; `=` zwolniona, `?` nieużywana | 102, 11–12 |
+| możliwość paragonu | `LPC` | `\|B`kod (0 = można) | 56–57 |
+| numer doby | `SQR\|A6` | `\|A6\|B`numer raportu, do którego wpada sprzedaż | 163–164 |
+| liczniki dobowe | `SQR\|A1` paragony, `SQR\|A2` anulowane | `\|A`rodzaj`\|B`wartość | 163–164 |
+| kwoty od raportu | `SAR\|C1` | `\|C1\|DA`brutto`^B`netto`^C`podatek`^D`podatek`^E`brutto łącznie | 84, 12–13 |
+| ostatni paragon | `SER` | `\|J`numer | 84–85 |
+| otwarcie | `LOR` | — (448 już otwarty) | 57 |
+| NIP nabywcy | `LNP\|OA`NIP[`^B`linia] | — | 73–74 |
+| pozycja | `LIT\|GA`nazwa`^B`A–G`^C`ilość`^D`cena`^E`wartość | — (423, 443, 445, 464, 710) | 60–64 |
+| płatność | `LBP\|KA`1–7`^B`nazwa`^C`kwota`^X`rodzaj [`^D0` reszta] | — | 68–70, 32–33 |
+| zamknięcie | `LCL\|RA`suma | — (465, 475, 482, 710, 711, 1008) | 79; błędy s. 3–5 |
+| anulowanie | `LCL\|RB` | — (449 brak paragonu) | 79–80 |
+| raport dobowy | `RRP\|I1\|J1` | — = **tylko przyjęty** (s. 165); `RNR` przed i po | 165, 153 |
+| raport miesięczny | `RPP\|E1\|FB`rrmm | — (503, 507) | 166, 152 |
 
-Rodzaje płatności online `X` (s. 32–33): 1 gotówka, 2 karta, 4 bon, 5 czek, 6 kredyt, 7 przelew,
-8 voucher, 9 mobilna, 10 inna (3 wyłączone z `LBP`). Nazwa inna niż typ drukuje się w nawiasie
-za typem (online s. 1–2). Bity `ySR`: zestaw 2 — 68 otwarty paragon, 71 paragon anulowany,
-74 ostatnia transakcja zakończona prawidłowo; zestaw 3 — 1 brak papieru, 2 awaria, 5 drukarka
-sprawna, 6 bliski koniec papieru (s. 161–163). Liczba szesnastkowa, bit 0 najmłodszy.
+Rodzaje płatności `X` (s. 32–33): 1 gotówka, 2 karta, 4 bon, 5 czek, 6 kredyt, 7 przelew,
+8 voucher, 9 mobilna, 10 inna (3 nie dla `LBP`). Nazwa płatności 1..długość linii − 22 znaków
+(s. 33), nazwa towaru i NIP 1..długość linii (s. 14, 38); drukarka sama zmienia nazwę towaru
+(wielkie litery, obce znaki na spację, s. 14). Bity `ySR` (liczba szesnastkowa, bit 0
+najmłodszy, zera wiodące dowolne): zestaw 2 — 3 tryb szkoleniowy, 68 otwarty paragon, 71 paragon
+anulowany, 74 ostatnia transakcja poprawna, 79 i 115 raport dobowy wymagany / zaległy,
+87 sprzedaż zablokowana, 90 ograniczone działanie; zestaw 3 — 1 brak papieru, 2 awaria,
+3 przerwany wydruk czeka w drukarce, 4 podniesiona głowica, 5 drukarka sprawna (s. 159–163).
 
-## Drukarka online: brak papieru anuluje paragon (online s. 1)
+## Konfiguracja drukarki (s. 154–155)
 
-Próba pozycji albo zamknięcia bez papieru **sama anuluje paragon**. Inaczej niż POSNET i Novitus:
-po włożeniu papieru nie ma czego dokończyć — paragon trzeba wystawić od nowa. `YLE` podaje
-przyczynę anulowania (s. 133), `ySR` zestaw 2 bit 71 = anulowany, bit 68 = 0.
+Port TCP, tryb klient/serwer i szyfrowanie to parametry usługi „protokół” na sockecie, bez
+wartości domyślnych. **Wymagane: protokół STX, tryb serwera, szyfrowanie wyłączone**, port
+wpisany w Front Desku. W trybie klienta drukarka sama łączy się z serwerem; szyfrowanie nie jest
+opisane. Cisza na porcie nie rozróżnia tych przyczyn — sterownik odmawia sprzedaży.
 
-## Zalecana sekwencja paragonu
+## 1. Kontrola przed pobraniem pieniędzy — same odczyty
 
-1. `ySR|R3` → brak papieru (bit 1) albo awaria (bit 2): nie zaczynaj, pokaż komunikat.
-2. `ySR|R2` → bit 68 = 1: wisi poprzedni paragon — `LCL|RB`, potem dalej.
-3. `SER` → zapamiętaj numer **N**; `FTR` → sprawdź stawki z kartoteki.
-4. `LOR`, potem każda pozycja `LIT` (wartość = cena × ilość zaokrąglona do grosza).
-5. Płatności `LBP` (suma płatności − reszta = suma paragonu), potem `LCL|RA`suma.
-6. Odpowiedź z pustym `<error_desc>` → paragon wydrukowany.
+Każdy krok inny niż oczekiwany = odmowa sprzedaży, zanim klient zapłaci (`check()`):
 
-## Wynik nieznany (cisza, zerwane połączenie, zła suma w odpowiedzi)
+1. `ySR` odpowiada z poprawną sumą (CRC z FS, port, protokół, online — inne urządzenie: błąd 1,
+   s. 54). Zestaw 2: bity 3, 68, 79, 87, 90, 115 = 0. Zestaw 3: bity 1–4 = 0, bit 5 = 1.
+2. `YiR|A1`: protokół `STX`, tryb `1` (serwer), szyfrowanie `0`.
+3. `XHR|w` → strona kodowa; sterownik koduje nią tekst.
+4. `XHR|n` → subpole `C` = długość linii; sprawdza nazwy towarów, NIP i nazwy płatności.
+5. `FTR` → każda użyta stawka istnieje i równa się stawce z kartoteki.
+6. `LPC` → `B0`.
+7. Paragon: wartość pozycji = cena × ilość zaokrąglona do grosza, suma > 0, płatności − reszta =
+   suma, najwyżej 7 płatności.
 
-Nigdy nie wysyłaj paragonu drugi raz, zanim nie ustalisz z odpowiedzi drukarki, czy pierwszy
-wyszedł. **Nie powtarzaj `LIT`, `LBP` ani `LCL` z tym samym `command_id`** — dokument mówi, że
-protokół „umożliwia retransmisje” (p. s. 5), ale nie, że drukarka rozpozna powtórkę.
+## 2. Paragon
 
-1. Połącz się ponownie, nowy `command_id`.
-2. `ySR|R2`:
-   - bit 68 = 1 → paragon dalej otwarty, nie wyszedł: `LCL|RB` i cały paragon od nowa;
-   - bit 68 = 0 → idź dalej.
-3. `SER`: numer = **N + 1** i bit 74 = 1 → paragon wyszedł, zapisz sukces, nie powtarzaj.
-   Numer = **N** → nie wyszedł (anulowany, np. bit 71 = 1, przyczyna w `YLE`) — wystaw od nowa.
-4. Raport dobowy między krokami zmienia numerację (wybór emulatora: od nowa w dobie, niżej) —
-   sterownik nie robi raportu w trakcie rozstrzygania. Gdy numer jest inny niż N i N + 1 albo
-   drukarka dalej milczy: paragon „do sprawdzenia ręcznie”, bez powtórki.
+1. Odczyt stanu **przed**: `SQR|A6` (doba), `SER` (N), `SQR|A1`, `SQR|A2`, `SAR|C1` `E`, znowu
+   `SQR|A6` (doba bez zmian w trakcie odczytu).
+2. `LOR`, `LNP` (jeśli NIP; wybór: zaraz po `LOR`, dokument nie mówi kiedy), po jednym `LIT`
+   na pozycję (niepodzielność wielu pozycji nie jest opisana), `LBP` każdej płatności.
+3. `LCL|RA`suma — **wysłany raz**, bez ponowienia po `SL` i po błędzie.
+4. Każda inna odpowiedź niż pusty błąd z własnym id — także przed `LCL` — to rozstrzyganie. Po
+   pustym błędzie na `LCL` też (czy to „przyjęty”, czy „wydrukowany” — dokument milczy).
 
-## Miejsca, w których dokument milczy — wybór emulatora i bezpieczna droga sterownika
+## 3. Rozstrzyganie wyniku
 
-| Miejsce | Emulator | Sterownik (bezpieczny przy każdej reakcji) |
+**Zasada nadrzędna:** po wysłaniu `LCL|RA` bez jednoznacznej odpowiedzi (pusty błąd, własny id)
+sterownik **nigdy nie drukuje ponownie sam**. Każdy błąd po `LCL|RA` — także 710, 711, 712 — to
+rozstrzyganie, nie powtórka. Wynik jest jeden z trzech:
+
+1. Nowe połączenie, jeśli stare zamilkło. `ySR`: bit 68 = 1 → `LCL|RB`; jego wynik niczego nie
+   rozstrzyga (przy zamkniętym w międzyczasie paragonie dostanie 449 — S1 audytu). Ponownie
+   `ySR`: bit 68 dalej 1 → **ręcznie**.
+2. Odczyt stanu **po** (jak przed). Doba inna niż przed albo bit 3 zestawu 3 = 1 → **ręcznie**.
+3. Porównanie po − przed:
+
+| Wynik | Komplet dowodów |
+|---|---|
+| **wyszedł** | `LCL\|RA` wysłany; `SER` +1, `SQR A1` +1, `SQR A2` +0, `SAR C1 E` + suma paragonu, bit 74 = 1 |
+| **nie wyszedł** | odpowiedź była błędem albo jej brak; `SER` +0, `SQR A1` +0, `SAR C1 E` +0, `SQR A2` +0 lub +1 |
+| **do sprawdzenia ręcznie** | każdy inny układ, brak odczytu, zmiana doby, przerwany wydruk |
+
+„Ręcznie”: obsługa porównuje taśmę z transakcją; sterownik niczego nie powtarza. Pusta
+odpowiedź na `LCL` przy dowodach niezgodnych z „wyszedł” też daje „ręcznie”.
+
+## Brak papieru
+
+Online s. 1: brak papieru przy pozycji albo zamknięciu anuluje paragon. Ale s. 163 (bit 3
+zestawu 3: przerwany wydruk czeka), s. 80 (`LCP` wznawia) i błędy s. 4 (711) znają wydruk
+wstrzymany, a koniec papieru w trakcie wydruku zamkniętego paragonu nie jest opisany. Brak papieru
+po `LCL|RA` **nie znaczy** więc „wystaw od nowa”: rozstrzygają dowody, bit 3 = 1 daje „ręcznie”.
+
+## Scenariusze audytu w testach (`reference-client.test.ts`)
+
+| # | Co się dzieje (awaria emulatora) | Wynik klienta |
 |---|---|---|
-| zakres CRC przy FS (p. s. 8) | liczy z FS | liczy tak samo; potwierdza na bajtach z macierzy zgodności |
-| powtórzony rozkaz z tym samym id (p. s. 5) | wykonuje ponownie | nigdy nie powtarza rozkazu zmieniającego stan; rozstrzyga `ySR` + `SER` |
-| kiedy `SL` (p. s. 9) | inne połączenie w trakcie rozkazu | jedno połączenie; po `SL` czeka i ponawia **ten** rozkaz (nie był przyjęty) |
-| budowa odpowiedzi ze statusem ≠ SA | pełny nagłówek, puste dane | patrzy tylko na status |
-| limit ramek rozkazu `SK` (p. s. 6) | 16 | jeden rozkaz = jedna ramka (wszystkie użyte rozkazy mieszczą się w 956 bajtach) |
-| receiver_status (s. 7) | `''`, `ALL`, `FP` | wysyła pusty albo `ALL` |
-| zaokrąglenie wartości pozycji i rabatu % | połowa w górę | wysyła rabat kwotowy `B`; przy 464 bierze wartość z `<error_info>` tylko do logu, paragon anuluje |
-| pozycja korekcyjna `F0` (s. 61) | nieemulowana (12) | sterownik jej nie używa (anuluje cały paragon) |
-| tryb blokowy `LOR\|C1`, pola `Z`/`Y` | nieemulowane | wysyła goły `LOR` |
-| brak papieru przy `LOR` i przy `LCL\|RB` | przyjmuje | po każdej odmowie sprawdza `ySR`; nie zakłada, że paragon jest otwarty |
-| awaria mechanizmu (712) w paragonie | paragon zostaje | traktuje jak wynik nieznany: `ySR` bit 68 rozstrzyga |
-| numer błędu raportu przy otwartym paragonie | 448 | przed raportem `ySR` bit 68 = 0, inaczej `LCL\|RB` |
-| powtórzony raport dobowy zerowy | drukuje kolejny | każdą odmowę raportu uznaje za „raport nie wykonany”; przed i po raporcie `RNR` |
-| numeracja paragonów po raporcie dobowym (s. 87, 154: para „doba, numer”) | od nowa | porównuje numer tylko w obrębie doby; po raporcie nowy N z `SER` |
-| rodzaje raportów `RRP` ≠ 1, `RPP` 2, 5–8 | 502 | używa tylko `RRP\|I1\|J1` i `RPP\|E1\|FB` |
-| raport miesięczny za bieżący miesiąc | 507 | wysyła tylko za zamknięty miesiąc; 507/503 = „nie wykonany” |
-| sposób kodowania bitów `ySR` | hex wielkimi, pełna szerokość | przyjmuje obie wielkości liter i zera wiodące lub ich brak (p. s. 4) |
-| pusty paragon anulowany | nie liczy się jako anulowany | nie wysyła `LCL\|RB` po samym `LOR`, gdy nie musi |
-| `<field_subf_el_desc>` dla subpola | deskryptor pola + subpola (`GD`) | traktuje `<error_info>` jako tekst do logu |
-| teksty `YER` | własne emulatora | pokazuje kod, tekst tylko pomocniczo |
-| port TCP | 9200 (dokument podaje tylko zakres `<eth_ip_port>`, s. 24) | port z konfiguracji drukarki |
+| S1 | `LCL` kończy się po odczycie z nowego połączenia (`lateCommit`) | wyszedł, jeden paragon |
+| S2 | pierwszy paragon doby, odpowiedź zgubiona, raport z menu (`dropAfterCommit`, `dailyAfterCommit`) | ręcznie |
+| S3 | nasz `LCL` → 710, cudzy paragon na tę samą kwotę (`paperOutOn: LCL`, `foreignReceipt`) | ręcznie |
+| S4 | anulowany zajmuje numer (`cancelTakesNumber`) | ręcznie |
+| S5 | papier kończy się w trakcie wydruku, 711 (`paperOutDuringPrint`) | ręcznie |
+| S6 | przed odpowiedzią stara odpowiedź (`staleReply`) | ramka pominięta; wynik z własnej |
+| S7 | odmowa `LIT` (`refuseCommand: LIT`) | nie wyszedł (anulowany) |
+| S8 | papier kończy się przy pozycji (`paperOutOn: LIT`) | nie wyszedł; następny przechodzi |
+| S9 | `SL` na wszystko (`busy`) | odmowa przed płatnością |
+| S10 | tryb szkoleniowy (`training`) | odmowa przed płatnością |
+| S11 | `LCL` → 475 i odrzucone `LCL\|RB` | ręcznie (paragon dalej otwarty) |
+
+Ustawienia `clientMode` i `encryption` zmieniają tylko odpowiedź `YiR` — emulator mówi dalej STX.
+
+## Miejsca, w których dokument milczy — wybór emulatora i droga sterownika
+
+| Miejsce | Emulator | Sterownik |
+|---|---|---|
+| powtórzony rozkaz z tym samym id (p. s. 5) | wykonuje ponownie | nigdy nie powtarza rozkazu zmieniającego stan |
+| kiedy `SL` (p. s. 9) | inne połączenie w trakcie rozkazu | jedno połączenie; `SL` → nowy id, `LCL` → rozstrzyganie |
+| limit ramek `SK` (p. s. 6) | 16 | jedna ramka na rozkaz |
+| numeracja `SER` po raporcie dobowym i po anulowaniu | od nowa w dobie; anulowany bez numeru | para (doba, `SER`) i liczniki |
+| `YLE` po kolejnym rozkazie | zeruje | tylko do komunikatu, zaraz po błędzie |
+| kiedy `LNP` (s. 73) | przy otwartym paragonie; NIP pod płatnościami | zaraz po `LOR` |
+| pozostałe pola `XHR` | błąd 3 | używa tylko `w` i `n` |
+| `XTR`, `YiR` | model 999, podgrupa `EMU`; usługa tylko na sockecie 1 | `XTR` tylko do logu |
+| bit 74 po 711 | ustawiony | rozstrzyga bit 3 zestawu 3 |
+| zaokrąglenie wartości pozycji | połowa w górę | przy 464 anuluje paragon |
+| raport przy otwartym paragonie, zerowy powtórzony | 448; drukuje kolejny | przed raportem bit 68 = 0; `RNR` przed i po |
+| `RRP` ≠ 1, `RPP` 2, 5–8; teksty `YER` | 502; teksty własne | tylko `RRP\|I1\|J1`, `RPP\|E1\|FB`; kod błędu |
+| port TCP | 9200 | z konfiguracji drukarki (s. 154–155) |
 
 ## Sprzeczności i różnice wersji
 
-- Spis treści dokumentu głównego numeruje część punktów dwa razy (np. „2.1.1” LPC i LOI) —
-  sterownik odwołuje się do rozkazów po deskryptorze, nie po numerze punktu.
-- `YSR` (zestawy po 32 bity, s. 45–47) i `ySR` (online, 128/128/32 bity, s. 156–163) mają inne
-  numery bitów dla tych samych zdarzeń. Sterownik drukarek online używa wyłącznie `ySR`.
-- Pola `LOR`, `LIT`, `LDS` różnią się między modelami (D10/ZETA, SIGMA/MERA+, ONLINE, INFIS,
-  s. 57, 60–61, 66) — sterownik używa tylko pól wspólnych z tabeli wyżej.
+- `SQR` ma dwa opisy: s. 83 (nie dla online) i s. 163–164 (online) z innym znaczeniem części
+  rodzajów. Sterownik używa tylko 1, 2 i 6 z opisu online.
+- `YSR` (32 bity, s. 45–47) i `ySR` (online, s. 156–163) mają inne numery bitów. Tylko `ySR`.
+- Długość linii: MERA w wersji ONLINE_ver_2 to jednocześnie MERA+ (42) i ONLINE (64) — stąd
+  odczyt `XHR|n`, nie stała.
+- Pola `LOR`, `LIT`, `LDS` różnią się między modelami (s. 57, 60–61, 66), ONLINE_ver_2 dodaje
+  pola (s. 151) — sterownik używa tylko pól z tabeli wyżej, po deskryptorach.

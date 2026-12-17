@@ -38,9 +38,9 @@ const ascii = (text: string) => [...text].map((c) => c.charCodeAt(0) & 0xff);
 export type HeaderFields = string[];
 
 /**
- * Buduje ramkę. Suma liczona „od pierwszego znaku bloku header do ostatniego znaku bloku data”
- * (p. s. 8). wybór: zakres obejmuje leżący między nimi FS — inaczej przy pustym nagłówku nie
- * byłoby „pierwszego znaku”; to samo wyliczenie stosuje strona odbiorcza.
+ * Buduje ramkę. Suma obejmuje znaki od początku bloku nagłówka do końca bloku danych (p. s. 8).
+ * wybór: zakres obejmuje leżący między nimi FS — inaczej przy pustym nagłówku nie byłoby znaku
+ * początkowego; to samo wyliczenie stosuje strona odbiorcza.
  */
 export function buildFrame(header: HeaderFields | string, data: ArrayLike<number>): Uint8Array {
 	const head = ascii(typeof header === 'string' ? header : header.join('\x1d'));
@@ -66,7 +66,7 @@ const isHex = (b: number) => (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46
 
 /**
  * Strumień bajtów z gniazda → ramki. Ramka może przyjść w kawałkach albo sklejona z następną.
- * Bajty poza ramką są pomijane („kasa nie pytana nie przyśle danych”, p. s. 5 — dokument nie
+ * Bajty poza ramką są pomijane (p. s. 5: urządzenie nie wysyła nic bez rozkazu — dokument nie
  * mówi o śmieciach na łączu; wybór: cisza). STX w środku ramki: STX nie może wystąpić w blokach
  * (p. s. 5), więc wybór — poprzednia ramka dostaje SE, od STX zaczyna się nowa.
  */

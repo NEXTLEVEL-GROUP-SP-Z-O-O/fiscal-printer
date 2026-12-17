@@ -83,6 +83,7 @@ export const ERROR_TEXT: Record<number, string> = {
 	503: 'BRAK RAPORTÓW',
 	507: 'MIESIĄC TRWA',
 	710: 'BRAK PAPIERU',
+	711: 'WYDRUK PRZERWANY, BRAK PAPIERU',
 	712: 'AWARIA DRUKARKI'
 };
 
@@ -97,6 +98,26 @@ export type Faults = {
 	dropAfterCommit: boolean;
 	badCrc: 'off' | 'replies';
 	offline: boolean;
+	/** Deskryptor rozkazu, przy którym kończy się papier (S3, S8 audytu). */
+	paperOutOn: string;
+	/** Papier kończy się w trakcie wydruku zamkniętego paragonu: paragon w pamięci, wydruk czeka (S5). */
+	paperOutDuringPrint: boolean;
+	/** `LCL` z `RA` wykonuje się dopiero po pierwszym rozkazie z innego połączenia (S1). */
+	lateCommit: boolean;
+	/** Raport dobowy z menu zaraz po zamknięciu paragonu (S2). */
+	dailyAfterCommit: boolean;
+	/** Po każdym `LCL` z `RA` z innego interfejsu wychodzi cudzy paragon na tę samą kwotę (S3). */
+	foreignReceipt: boolean;
+	/** Anulowany paragon z pozycjami zajmuje numer `SER` (S4; dokument milczy). */
+	cancelTakesNumber: boolean;
+	/** Przed każdą odpowiedzią drukarka wysyła jeszcze raz poprzednią odpowiedź połączenia (S6). */
+	staleReply: boolean;
+	/** Tryb szkoleniowy: bit 3 zestawu 2 `ySR` (s. 162; S10). */
+	training: boolean;
+	/** Usługa protokołu na sockecie w trybie klienta (`YiR`, s. 154–155). */
+	clientMode: boolean;
+	/** Usługa protokołu na sockecie z szyfrowaniem (`YiR`, s. 155). */
+	encryption: boolean;
 };
 
 export const NO_FAULTS: Faults = {
@@ -109,7 +130,17 @@ export const NO_FAULTS: Faults = {
 	silentAfterCommit: false,
 	dropAfterCommit: false,
 	badCrc: 'off',
-	offline: false
+	offline: false,
+	paperOutOn: '',
+	paperOutDuringPrint: false,
+	lateCommit: false,
+	dailyAfterCommit: false,
+	foreignReceipt: false,
+	cancelTakesNumber: false,
+	staleReply: false,
+	training: false,
+	clientMode: false,
+	encryption: false
 };
 
 export type Out = { replies: Uint8Array[]; close: boolean };
@@ -117,21 +148,26 @@ export type Out = { replies: Uint8Array[]; close: boolean };
 /** Połączenie: własny stan kompletowania ramek (p. s. 7 mówi o ramkach jednego nadawcy). */
 export class Session {
 	readonly assembler = new Assembler();
+	/** Ostatnia odpowiedź na rozkaz — dla awarii „spóźniona odpowiedź” (staleReply). */
+	lastReply: Uint8Array | null = null;
 	constructor(readonly id: number) {}
 }
 
 type Discount = { surcharge: boolean; percent: number | null; amount: number; desc: string };
 type Item = { name: string; slot: number; qty: string; unit: string; price: number; gross: number; discount: Discount | null; value: number; lines: string[] };
 type Pay = { kind: number; name: string; value: number };
-type Tx = { items: Item[]; payments: Map<number, Pay>; changes: Map<number, Pay> };
+type Tx = { items: Item[]; payments: Map<number, Pay>; changes: Map<number, Pay>; nip: string[] };
 type Daily = { no: number; date: string; totals: Totals };
-type Ctx = { fields: string[]; out: string[]; printed: boolean; conn: number };
+/** [closing] — kwota z `LCL|RA`, gdy rozkaz próbował zamknąć paragon (awaria foreignReceipt). */
+type Ctx = { fields: string[]; out: string[]; printed: boolean; conn: number; closing?: number };
 
 /**
  * receiver_status, na które drukarka odpowiada (s. 7): model, podgrupa, grupa, „ALL”, pusty.
  * wybór: emulator nie udaje konkretnego modelu — zna tylko grupę drukarek „FP” (s. 7).
  */
-const RECEIVERS = ['', 'ALL', 'FP'];
+const RECEIVERS = ['', 'ALL', 'FP', 'EMU', '999'];
+/** XTR (s. 114–115). wybór: numer modelu 999 i podgrupa „EMU” — żadna prawdziwa drukarka ich nie ma (s. 7). */
+const MODEL = { name: 'EMULATOR ONLINE', no: '999', subgroup: 'EMU', firmware: 'EMU', firmwareNo: '1' };
 const UNIQUE = 'EMU0000000001'; // <unique_no> do 14 znaków (s. 10)
 /** <line_max_len> = <generator_main_line_max_len> = 64 dla drukarek ONLINE (s. 8, 30). */
 const LINE_MAX = 64;
@@ -168,6 +204,10 @@ export class Printer implements Device {
 	/** Bity 71 i 74 zestawu 2 ySR (s. 161). */
 	lastCancelled = false;
 	lastOk = false;
+	/** Bit 3 zestawu 3 ySR (s. 163): wydruk przerwany brakiem papieru czeka w kontrolerze. */
+	pendingPrintout = false;
+	/** Wstrzymane zamknięcie paragonu (awaria lateCommit). */
+	pendingCommit: { data: Uint8Array; h: Header; conn: number } | null = null;
 	startedAt = '';
 	sleep: (ms: number) => Promise<void> = (ms) => Bun.sleep(ms);
 	private journal_: Journal;
@@ -206,6 +246,8 @@ export class Printer implements Device {
 		this.lastError = { code: 0, info: null };
 		this.lastCancelled = false;
 		this.lastOk = false;
+		this.pendingPrintout = false;
+		this.pendingCommit = null;
 		this.tape_.clear();
 		this.startedAt = fmtDateTime(this.now());
 		this.log(0, 'info', 'Stan drukarki zresetowany.');
@@ -219,6 +261,7 @@ export class Printer implements Device {
 	setFaults(input: Partial<Faults & { codePage: string }>) {
 		const next = { ...this.faults, ...input };
 		if (!/^[A-Za-z]{0,3}$/.test(next.refuseCommand)) throw new Error('Rozkaz: deskryptor do trzech liter, np. LCL.');
+		if (!/^[A-Za-z]{0,3}$/.test(next.paperOutOn)) throw new Error('Koniec papieru przy rozkazie: deskryptor do trzech liter, np. LCL.');
 		if (!Number.isInteger(next.refuseCode) || next.refuseCode < 1 || next.refuseCode > 65535) throw new Error('Kod odmowy: liczba całkowita 1–65535.');
 		if (!(next.delaySeconds >= 0 && next.delaySeconds <= 120)) throw new Error('Opóźnienie: 0–120 s.');
 		if (!['off', 'replies'].includes(next.badCrc)) throw new Error('Zła suma: off albo replies.');
@@ -236,7 +279,17 @@ export class Printer implements Device {
 			silentAfterCommit: !!next.silentAfterCommit,
 			dropAfterCommit: !!next.dropAfterCommit,
 			badCrc: next.badCrc,
-			offline: !!next.offline
+			offline: !!next.offline,
+			paperOutOn: next.paperOutOn,
+			paperOutDuringPrint: !!next.paperOutDuringPrint,
+			lateCommit: !!next.lateCommit,
+			dailyAfterCommit: !!next.dailyAfterCommit,
+			foreignReceipt: !!next.foreignReceipt,
+			cancelTakesNumber: !!next.cancelTakesNumber,
+			staleReply: !!next.staleReply,
+			training: !!next.training,
+			clientMode: !!next.clientMode,
+			encryption: !!next.encryption
 		};
 		this.log(0, 'info', `Awarie: ${JSON.stringify(this.faults)} · strona kodowa ${CODE_PAGE_LABELS[this.codePage]}`);
 	}
@@ -254,6 +307,16 @@ export class Printer implements Device {
 				dropAfterCommit: 'boolean',
 				badCrc: 'string',
 				offline: 'boolean',
+				paperOutOn: 'string',
+				paperOutDuringPrint: 'boolean',
+				lateCommit: 'boolean',
+				dailyAfterCommit: 'boolean',
+				foreignReceipt: 'boolean',
+				cancelTakesNumber: 'boolean',
+				staleReply: 'boolean',
+				training: 'boolean',
+				clientMode: 'boolean',
+				encryption: 'boolean',
 				codePage: 'string'
 			})
 		);
@@ -295,8 +358,8 @@ export class Printer implements Device {
 	 * Jedna ramka ze strumienia połączenia. Ramki z niezgodnym CRC, nie do tej drukarki i puste
 	 * zostają bez odpowiedzi (p. s. 5, 6, 8); błędy ramki i nagłówka dostają status transmisji.
 	 * Kompletny rozkaz idzie do jednej kolejki drukarki. Rozkaz z innego połączenia, gdy kolejka
-	 * pracuje, dostaje „SL” (p. s. 9: „rozkaz chwilowo nie może zostać przyjęty”) — wybór: dokument
-	 * nie mówi, kiedy drukarka jest zajęta; rozkazy tego samego połączenia czekają w kolejce.
+	 * pracuje, dostaje „SL” (p. s. 9: rozkaz w tej chwili nieprzyjęty) — wybór: dokument nie mówi,
+	 * kiedy drukarka jest zajęta; rozkazy tego samego połączenia czekają w kolejce.
 	 */
 	submit(item: Inbound, s: Session): Promise<Out> {
 		const none: Out = { replies: [], close: false };
@@ -337,10 +400,26 @@ export class Printer implements Device {
 		}
 		if ('status' in done) return Promise.resolve(this.status(String(h.id), done.status, s.id, h));
 		if (this.faults.busy || (this.active && this.active.conn !== s.id)) return Promise.resolve(this.status(String(h.id), 'SL', s.id, h));
+		if (this.faults.lateCommit && /^LCL\x1d(?:[^\x1d]*\x1d)*R(?:[^\x1d]*\x1e)*A/.test(this.decode(done.done))) {
+			this.pendingCommit = { data: done.done, h, conn: s.id };
+			this.log(s.id, 'info', 'Awaria: zamknięcie paragonu wstrzymane do rozkazu z innego połączenia, bez odpowiedzi (S1).');
+			return Promise.resolve(none);
+		}
 
 		this.active = { conn: s.id, count: (this.active?.count ?? 0) + 1 };
 		const run = this.queue.then(async () => {
 			const out = this.execute(done.done, h, s.id);
+			const late = this.pendingCommit;
+			if (late && late.conn !== s.id) {
+				this.pendingCommit = null;
+				this.log(late.conn, 'info', 'Awaria: wstrzymane zamknięcie paragonu wykonane po odpowiedzi na rozkaz innego połączenia (S1).');
+				this.execute(late.data, late.h, late.conn);
+			}
+			if (this.faults.staleReply && s.lastReply && out.replies.length) {
+				this.log(s.id, 'info', 'Awaria: przed odpowiedzią idzie jeszcze raz poprzednia odpowiedź połączenia (S6).');
+				out.replies.unshift(s.lastReply);
+			}
+			if (out.replies.length) s.lastReply = out.replies.at(-1)!;
 			if (this.faults.delaySeconds) await this.sleep(this.faults.delaySeconds * 1000);
 			return out;
 		});
@@ -369,14 +448,17 @@ export class Printer implements Device {
 	/**
 	 * Wykonuje kompletny rozkaz `<command_desc> {GS <field>}` (s. 53–54) i buduje odpowiedź
 	 * `{GS <field>}` albo `<error_desc> [GS <error_info>]` (s. 54). Powtórzony rozkaz z tym samym
-	 * command_id jest wykonywany jeszcze raz — wybór: p. s. 5 mówi tylko, że protokół „umożliwia
-	 * retransmisje”, nie że drukarka rozpoznaje powtórkę; emulator przyjmuje wariant gorszy dla
-	 * sterownika.
+	 * command_id jest wykonywany jeszcze raz — wybór: p. s. 5 dopuszcza retransmisje, ale nie mówi,
+	 * że drukarka rozpoznaje powtórkę; emulator przyjmuje wariant gorszy dla sterownika.
 	 */
 	private execute(data: Uint8Array, h: Header, conn: number): Out {
 		const [desc, ...fields] = this.decode(data).split(G);
 		const ctx: Ctx = { fields, out: [], printed: false, conn };
 		let reply: string;
+		if (this.faults.paperOutOn === desc && !this.faults.noPaper) {
+			this.faults.noPaper = true;
+			this.log(conn, 'info', `Awaria: papier skończył się przy rozkazie ${desc}.`);
+		}
 		try {
 			if (this.faults.refuseCommand && this.faults.refuseCommand === desc) {
 				this.log(conn, 'info', `Awaria: odmowa ${desc} kodem ${this.faults.refuseCode}.`);
@@ -394,6 +476,11 @@ export class Printer implements Device {
 			reply = `${e.code}${e.info !== null ? G + e.info : ''}`;
 		}
 		const frame = this.frame(String(h.id), 'SA', reply, conn, h);
+		if (ctx.printed && this.faults.dailyAfterCommit) {
+			this.log(0, 'info', 'Awaria: raport dobowy z menu drukarki zaraz po paragonie (S2).');
+			if (!this.tx && !this.faults.noPaper && !this.faults.mechanism) this.dailyReport();
+		}
+		if (ctx.closing !== undefined && this.faults.foreignReceipt && !this.tx) this.foreignSale(ctx.closing);
 		if (ctx.printed && this.faults.dropAfterCommit) {
 			this.log(conn, 'info', 'Awaria: zerwanie połączenia po zamknięciu paragonu (paragon wydrukowany).');
 			return { replies: [], close: true };
@@ -443,6 +530,7 @@ export class Printer implements Device {
 		this.lastCancelled = true;
 		if (!tx.items.length) return;
 		const sum = sumOf(tx.items.map((i) => i.value));
+		if (this.faults.cancelTakesNumber) this.receiptNo += 1;
 		this.totals.cancelledCount += 1;
 		this.totals.cancelledSum += sum;
 		this.print('cancelled', 'PARAGON FISKALNY', [
@@ -485,18 +573,48 @@ export class Printer implements Device {
 	}
 
 	/**
-	 * Zestawy ySR (s. 156–163): 1 — 128 bitów, 2 — 128 bitów (68 otwarty paragon, 71 paragon
-	 * anulowany, 74 ostatnia transakcja zakończona prawidłowo), 3 — 32 bity (1 brak papieru,
-	 * 2 awaria, 5 drukarka sprawna, 6 bliski koniec papieru — ustawiany także przy braku).
+	 * Zestawy ySR (s. 156–163): 1 — 128 bitów, 2 — 128 bitów (3 tryb szkoleniowy, 68 otwarty
+	 * paragon, 71 paragon anulowany, 74 ostatnia transakcja zakończona prawidłowo), 3 — 32 bity
+	 * (1 brak papieru, 2 awaria, 3 przerwany wydruk czeka, 5 drukarka sprawna, 6 bliski koniec
+	 * papieru — ustawiany także przy braku).
 	 * wybór: zapis szesnastkowy wielkimi literami, uzupełniony zerami do pełnej szerokości zestawu.
 	 */
 	packagesOnline(): Record<number, { bits: number[]; width: number }> {
 		const f = this.faults;
 		return {
 			1: { bits: [], width: 128 },
-			2: { bits: [...(this.tx ? [68] : []), ...(this.lastCancelled ? [71] : []), ...(this.lastOk ? [74] : [])], width: 128 },
-			3: { bits: [...(f.noPaper ? [1, 6] : []), ...(f.mechanism ? [2] : []), ...(!f.noPaper && !f.mechanism ? [5] : [])], width: 32 }
+			2: { bits: [...(f.training ? [3] : []), ...(this.tx ? [68] : []), ...(this.lastCancelled ? [71] : []), ...(this.lastOk ? [74] : [])], width: 128 },
+			3: { bits: [...(f.noPaper ? [1, 6] : []), ...(f.mechanism ? [2] : []), ...(this.pendingPrintout ? [3] : []), ...(!f.noPaper && !f.mechanism ? [5] : [])], width: 32 }
 		};
+	}
+
+	/** Raport dobowy fiskalny (rozkaz RRP albo menu drukarki). */
+	dailyReport() {
+		const now = this.now();
+		const entry: Daily = { no: this.dailyReports.length + 1, date: fmtDate(now), totals: this.totals };
+		this.dailyReports.push(entry);
+		this.print('daily', `RAPORT FISKALNY DOBOWY NR ${entry.no}`, [lr('DATA', entry.date), DIVIDER, ...salesBlock(this.vat, entry.totals), DIVIDER, ...receiptCounters(entry.totals)]);
+		this.totals = emptyTotals();
+		// wybór: numeracja paragonów od nowa w każdej dobie — paragon wskazuje się parą
+		// „numer doby, numer paragonu” (s. 87, 154).
+		this.receiptNo = 0;
+	}
+
+	/**
+	 * Paragon wystawiony z innego interfejsu (awaria foreignReceipt, S3): ktoś uzupełnił papier
+	 * i sprzedał towar na tę samą kwotę. wybór: jedna pozycja w pierwszej aktywnej stawce.
+	 */
+	foreignSale(total: number) {
+		const slot = this.vat.findIndex((v) => v !== INACTIVE);
+		if (slot < 0 || total <= 0) return;
+		this.faults.noPaper = false;
+		this.tx = { items: [{ name: 'INNY INTERFEJS', slot, qty: '1', unit: '', price: total, gross: total, discount: null, value: total, lines: [] }], payments: new Map(), changes: new Map(), nip: [] };
+		this.log(0, 'info', 'Awaria: cudzy paragon z innego interfejsu na tę samą kwotę (S3).');
+		try {
+			this.commit({ fields: [], out: [], printed: false, conn: 0 }, total);
+		} catch (e) {
+			if (!(e instanceof Fail)) throw e;
+		}
 	}
 
 	commit(ctx: Ctx, total: number) {
@@ -526,7 +644,10 @@ export class Printer implements Device {
 				DIVIDER,
 				...paid.filter((p) => p.value).map((p) => lr(`ZAPŁACONO ${label(p)}`, money(p.value))),
 				// wybór: wydruk reszty nie jest opisany — „RESZTA” z typem, gdy inny niż gotówka.
-				...[...tx.changes.values()].filter((p) => p.value).map((p) => lr(`RESZTA${p.kind === 1 ? '' : ` ${PAYMENT_KINDS[p.kind]}`}`, money(p.value)))
+				...[...tx.changes.values()].filter((p) => p.value).map((p) => lr(`RESZTA${p.kind === 1 ? '' : ` ${PAYMENT_KINDS[p.kind]}`}`, money(p.value))),
+				// wybór: miejsca NIP nabywcy na wydruku dokument nie podaje (LNP, s. 73) — pod płatnościami.
+				...(tx.nip.length ? [DIVIDER, lr('NIP NABYWCY', tx.nip[0]), ...tx.nip.slice(1)] : []),
+				...(this.faults.paperOutDuringPrint ? [center('WYDRUK PRZERWANY: BRAK PAPIERU')] : [])
 			],
 			`#${number} KASA 1`
 		);
@@ -534,10 +655,20 @@ export class Printer implements Device {
 		this.lastOk = true;
 		this.lastCancelled = false;
 		ctx.printed = true;
+		if (this.faults.paperOutDuringPrint) {
+			// S5 audytu: paragon jest w pamięci (SER, liczniki), wydruk czeka w kontrolerze (bit 3
+			// zestawu 3, s. 163), odpowiedź 711 (błędy s. 4). wybór: bit 74 ustawiony — paragon
+			// zakończony fiskalnie; dokument nie łączy tych bitów.
+			this.faults.noPaper = true;
+			this.pendingPrintout = true;
+			this.log(ctx.conn, 'info', 'Awaria: papier skończył się w trakcie wydruku paragonu — wydruk czeka (S5).');
+			throw new Fail(711);
+		}
 	}
 }
 
 const CODE_PAGES_ELZAB: CodePage[] = ['cp1250', 'cp852', 'mazovia']; // <transmission_code_page> (s. 51)
+const CODE_PAGE_NAMES: Partial<Record<CodePage, string>> = { cp1250: 'CP1250', cp852: 'CP852', mazovia: 'MAZOVIA' };
 
 type Run = (this: Printer, ctx: Ctx) => void;
 
@@ -597,7 +728,7 @@ const COMMANDS: Record<string, Run> = {
 		const g = this.fields(ctx, 'C');
 		if (g.has('C') && bit(g.need('C'), 'C')) throw new Fail(12, 'C');
 		if (this.tx) throw new Fail(448);
-		this.tx = { items: [], payments: new Map(), changes: new Map() };
+		this.tx = { items: [], payments: new Map(), changes: new Map(), nip: [] };
 		this.lastOk = false;
 		this.lastCancelled = false;
 	},
@@ -665,6 +796,7 @@ const COMMANDS: Record<string, Run> = {
 			return;
 		}
 		const total = price(r.need('A'), r.at('A'));
+		ctx.closing = total;
 		if (!this.tx) throw new Fail(449);
 		if (!this.tx.items.length) throw new Fail(482);
 		this.requirePaperInReceipt(ctx.conn);
@@ -677,6 +809,48 @@ const COMMANDS: Record<string, Run> = {
 			if (balance !== sum) throw new Fail(475);
 		}
 		this.commit(ctx, sum);
+	},
+	// s. 73–74: NIP nabywcy dla paragonu — A NIP, opcjonalnie B linia pod nim (oba 1..<line_max_len>).
+	// wybór: dokument nie mówi, kiedy rozkaz wysłać — emulator przyjmuje go przy otwartym paragonie
+	// (449 bez paragonu), kolejny zastępuje poprzedni.
+	LNP(ctx) {
+		const o = new Group(parts(this.fields(ctx, 'O').need('O'), R), 'AB', 'O');
+		const nip = text(o.need('A'), 1, LINE_MAX, o.at('A'));
+		const extra = o.has('B') ? [text(o.need('B'), 1, LINE_MAX, o.at('B'))] : [];
+		if (!this.tx) throw new Fail(449);
+		this.tx.nip = [nip, ...extra];
+	},
+	// s. 80: wznowienie wydruku przerwanego brakiem papieru. wybór: bez papieru 710; bez przerwanego
+	// wydruku rozkaz niczego nie robi i nie zgłasza błędu.
+	LCP() {
+		if (!this.pendingPrintout) return;
+		this.requirePrinter();
+		this.pendingPrintout = false;
+		this.print('resume', 'WZNOWIENIE WYDRUKU', [center('DOKOŃCZENIE PRZERWANEGO PARAGONU')]);
+	},
+	// s. 84, 12–13: liczniki kwotowe. Online: rodzaje 1–8 bez 4. wybór: faktur emulator nie
+	// wystawia (2, 6 — zera), opłat aptecznych nie ma (7 — 0,00).
+	SAR(ctx) {
+		const kind = integer(this.fields(ctx, 'C').need('C'), 1, 8, 'C');
+		if (kind === 4) throw new Fail(12, 'C');
+		const open = Array<number>(SLOTS).fill(0);
+		for (const i of this.tx?.items ?? []) open[i.slot] += i.value;
+		const sums = (gross: number[], tax: number[]) => {
+			const rates = (xs: number[]) => [...LETTERS].map((l, i) => `${l}${formatPrice(xs[i])}`).join(U);
+			const net = gross.map((g, i) => g - tax[i]);
+			return `A${rates(gross)}${R}B${rates(net)}${R}C${rates(tax)}${R}D${formatPrice(sumOf(tax))}${R}E${formatPrice(sumOf(gross))}`;
+		};
+		const zero = Array<number>(SLOTS).fill(0);
+		const counters: Record<number, string> = {
+			1: sums(this.totals.gross, this.totals.tax),
+			2: sums(zero, zero),
+			3: sums(open, open.map((g, i) => taxOf(g, this.vat[i]))),
+			5: `E${formatPrice(this.totals.cancelledSum)}`,
+			6: `E${formatPrice(0)}`,
+			7: `E${formatPrice(0)}`,
+			8: `A${[...LETTERS].map((l, i) => `${l}${formatPrice(open[i])}`).join(U)}`
+		};
+		ctx.out.push(`C${kind}`, `D${counters[kind]}`);
 	},
 	// s. 84–85: numer ostatnio wystawionego paragonu.
 	SER(ctx) {
@@ -727,6 +901,48 @@ const COMMANDS: Record<string, Run> = {
 		this.fields(ctx, '');
 		ctx.out.push(`B${UNIQUE}`);
 	},
+	// s. 107–109, 113–114: odczyt ustawień, jedno pole naraz (pola się wykluczają). Emulowane:
+	// w — strona kodowa transmisji (s. 30, 51), n — ustawienia drukowania (s. 34). wybór: pozostałe
+	// pola z listy ONLINE dają 3 jak pole nieznane; subpola n poza C to wartości emulatora.
+	XHR(ctx) {
+		const list = fieldParts(ctx);
+		if (list.length !== 1) throw new Fail(list.length ? 14 : 2);
+		const [f] = list;
+		if (f.content !== '') throw new Fail(6, f.desc);
+		if (f.desc === 'w') ctx.out.push(`wA${CODE_PAGE_NAMES[this.codePage]}`);
+		else if (f.desc === 'n') ctx.out.push(`nA2${R}B1${R}C${LINE_MAX}${R}D${LINE_MAX}${R}E1${R}F${LINE_MAX - 6}`);
+		else throw new Fail(3, f.desc);
+	},
+	// s. 114–115: typ urządzenia i kontrolery. Wartości emulatora (MODEL), nie prawdziwej drukarki.
+	XTR(ctx) {
+		this.fields(ctx, '');
+		ctx.out.push(
+			`B${MODEL.name}`,
+			`C${MODEL.no}`,
+			`D${MODEL.firmware}`,
+			`E${MODEL.firmwareNo}`,
+			`FAEMU${R}BEMU${R}CEMU`,
+			'GFP',
+			`H${MODEL.subgroup}`,
+			`IC${MODEL.no}${R}E${MODEL.firmwareNo}`,
+			`JD${MODEL.firmware}${R}E${MODEL.firmwareNo}`,
+			`KD${MODEL.firmware}${R}E${MODEL.firmwareNo}${R}^0`,
+			`L${MODEL.name}`,
+			`M${MODEL.firmware}`
+		);
+	},
+	// s. 172, 154–155: usługa na interfejsie (1 socket, 2 BT, 3 serial, 4 USB), B domyślnie 1.
+	// Socket 1 ma usługę protokół: STX, port, host, tryb (1 serwer), szyfrowanie. wybór: pozostałe
+	// interfejsy bez usługi (C).
+	YiR(ctx) {
+		const g = this.fields(ctx, 'AB');
+		const kind = integer(g.need('A'), 1, 4, 'A');
+		const no = g.has('B') ? integer(g.need('B'), 1, 999_999_999, 'B') : 1;
+		ctx.out.push(`A${kind}`, `B${no}`);
+		if (kind !== 1 || no !== 1) return void ctx.out.push('C');
+		const f = this.faults;
+		ctx.out.push(`DASTX${R}B${this.info.port}${R}C${this.info.host}${R}D${f.clientMode ? 0 : 1}${R}E${f.encryption ? 1 : 0}`);
+	},
 	// s. 132 i 45–47: bajty statusu, zestawy po 32 bity (8 znaków hex).
 	YSR(ctx) {
 		const g = this.fields(ctx, 'R');
@@ -765,14 +981,7 @@ const COMMANDS: Record<string, Run> = {
 		if (this.tx) throw new Fail(448);
 		this.requirePrinter();
 		// wybór: powtórzony raport zerowy nie jest odrzucany — dokument nie opisuje takiej odmowy.
-		const now = this.now();
-		const entry: Daily = { no: this.dailyReports.length + 1, date: fmtDate(now), totals: this.totals };
-		this.dailyReports.push(entry);
-		this.print('daily', `RAPORT FISKALNY DOBOWY NR ${entry.no}`, [lr('DATA', entry.date), DIVIDER, ...salesBlock(this.vat, entry.totals), DIVIDER, ...receiptCounters(entry.totals)]);
-		this.totals = emptyTotals();
-		// wybór: numeracja paragonów od nowa w każdej dobie — paragon wskazuje się parą
-		// „numer doby, numer paragonu” (s. 87, 154).
-		this.receiptNo = 0;
+		this.dailyReport();
 	},
 	// s. 166 i 152–153: raport okresowy online. Emulowane rodzaje 1 (szczegółowy) i 3 (skrócony).
 	RPP(ctx) {
@@ -781,7 +990,7 @@ const COMMANDS: Record<string, Run> = {
 		if (kind === 4) throw new Fail(12, 'E');
 		const range = new Group(parts(g.need('F'), R), 'ABCDEF', 'F');
 		if (g.has('S')) bit(g.need('S'), 'S');
-		// s. 44 (<settlement_auth>): pola G nie wolno przesyłać dla raportów innych niż rozliczeniowe.
+		// s. 44 (<settlement_auth>): pole G tylko przy raportach rozliczeniowych.
 		if (g.has('G') && kind !== 2 && kind !== 8) throw new Fail(14);
 		// wybór: raporty rozliczeniowe (2, 8) i zdarzeń (5–7) nie są emulowane — błąd 502.
 		if (kind !== 1 && kind !== 3) throw new Fail(502);
@@ -846,6 +1055,16 @@ const ELZAB_CONTROLS: Control[] = [
 	{ key: 'silentAfterCommit', label: 'Cisza po zamknięciu paragonu (paragon wydrukowany)', type: 'checkbox', group: 'fault' },
 	{ key: 'dropAfterCommit', label: 'Zerwanie połączenia po zamknięciu paragonu', type: 'checkbox', group: 'fault' },
 	{ key: 'offline', label: 'Nie odpowiada (cisza na wszystko)', type: 'checkbox', group: 'fault' },
+	{ key: 'paperOutOn', label: 'Papier kończy się przy rozkazie', type: 'text', group: 'fault', placeholder: 'np. LCL' },
+	{ key: 'paperOutDuringPrint', label: 'Papier kończy się w trakcie wydruku paragonu (711, wydruk czeka)', type: 'checkbox', group: 'fault' },
+	{ key: 'lateCommit', label: 'Zamknięcie paragonu kończy się po rozkazie z innego połączenia', type: 'checkbox', group: 'fault' },
+	{ key: 'dailyAfterCommit', label: 'Raport dobowy z menu zaraz po paragonie', type: 'checkbox', group: 'fault' },
+	{ key: 'foreignReceipt', label: 'Po zamknięciu cudzy paragon na tę samą kwotę', type: 'checkbox', group: 'fault' },
+	{ key: 'cancelTakesNumber', label: 'Anulowany paragon zajmuje numer', type: 'checkbox', group: 'fault' },
+	{ key: 'staleReply', label: 'Przed odpowiedzią poprzednia odpowiedź jeszcze raz', type: 'checkbox', group: 'fault' },
+	{ key: 'training', label: 'Tryb szkoleniowy (bit 3 zestawu 2)', type: 'checkbox', group: 'fault' },
+	{ key: 'clientMode', label: 'Socket w trybie klienta (YiR)', type: 'checkbox', group: 'setting' },
+	{ key: 'encryption', label: 'Szyfrowanie włączone (YiR)', type: 'checkbox', group: 'setting' },
 	{
 		key: 'badCrc',
 		label: 'Zła suma CRC16 w odpowiedzi',
