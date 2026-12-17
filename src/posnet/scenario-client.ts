@@ -53,7 +53,21 @@ export const createRig: CreateRig = async (start) => {
 			return result(await ask(`trline|na${item.name}|vt${item.slot}|pr${item.price}|il${item.qty}|${discount}`));
 		},
 		commit: async (total, payment) => {
-			if (payment?.card) return { ok: false, code: 'nie emulowane' };
+			if (payment?.card) {
+				// s. 314: formy przed trend; reszta (re1) tylko gdy wpłaty przekraczają należność.
+				const paid = payment.card + (payment.cash ?? 0);
+				const change = Math.max(0, paid - total);
+				const forms = [
+					`trpayment|ty2|wa${payment.card}|re0|`,
+					...(payment.cash ? [`trpayment|ty0|wa${payment.cash}|re0|`] : []),
+					...(change ? [`trpayment|ty0|wa${change}|re1|`] : [])
+				];
+				for (const form of forms) {
+					const res = result(await ask(form));
+					if (!res.ok) return res;
+				}
+				return result(await ask(`trend|to${total}|fp${paid}|${change ? `re${change}|` : ''}`));
+			}
 			return result(await ask(`trend|to${total}|${payment?.cash ? `fp${payment.cash}|` : ''}`));
 		},
 		cancel: async () => result(await ask('prncancel|')),
@@ -112,8 +126,7 @@ export const createRig: CreateRig = async (start) => {
 			noPaper: '0050'
 		},
 		unsupported: {
-			discount: 'rabat w pozycji (trline rp/rw, s. 295) — emulator POSNET odmawia go kodem ?2063',
-			card: 'formy płatności (trpayment, s. 314) — emulator POSNET zna tylko gotówkę (trend fp)'
+			discount: 'rabat w pozycji (trline rp/rw, s. 295) — emulator POSNET odmawia go kodem ?2063'
 		},
 		stop: () => {
 			wire?.end();

@@ -17,6 +17,8 @@ import {
 import { Printer } from './printer.ts';
 import { startPosnet } from './server.ts';
 import { startWeb } from '../core/web.ts';
+import { lr } from '../core/tape.ts';
+import { createRig } from './scenario-client.ts';
 
 /** Gniazdo POSNET i strona na losowych portach — jak `bun start --only posnet`. */
 function startEmulator() {
@@ -310,6 +312,187 @@ describe('receipt', () => {
 		const p = fresh();
 		sell(p, '<script>alert(1)</script>', 100, 0);
 		expect(p.tape[0].lines.some((l) => l.includes('<script>alert(1)</script>'.slice(0, 20)))).toBe(true);
+	});
+});
+
+describe('payment forms: trpayment, trpaymentdelete, trpaymentcanc, trend fp/re (p. 314–320, 325)', () => {
+	/** Transakcja z jedną pozycją 2,00 (vt1 = B 8%) — jak w przykładzie ze s. 314. */
+	function open(p: Printer, price = 200) {
+		ask(p, 'trinit|bm0|');
+		ask(p, `trline|naJabłka|vt1|pr${price}|wa${price}|`);
+	}
+	const settlement = (p: Printer) => {
+		const lines = p.tape.filter((d) => d.kind === 'receipt').at(-1)!.lines;
+		return lines.slice(lines.findIndex((l) => l === 'ROZLICZENIE PŁATNOŚCI') + 1, -3);
+	};
+
+	test('the example from p. 314–315: card 5,00 and cash change 3,00 (re1)', () => {
+		const p = fresh();
+		open(p);
+		expect(ask(p, 'trpayment|ty2|wa500|re0|').text).toBe('trpayment|#');
+		expect(ask(p, 'trpayment|ty0|wa300|re1|').text).toBe('trpayment|#');
+		expect(ask(p, 'trend|to200|re300|fp500|').text).toBe('trend|#');
+		expect(settlement(p)).toEqual([lr('KARTA', '5,00 PLN'), lr('RESZTA GOTÓWKA', '3,00 PLN')]);
+		expect(p.tape[0].lines).toContain(lr('SUMA PLN', '2,00'));
+		expect(p.snapshot().transaction).toBeNull();
+	});
+
+	test('a receipt without trpayment settles in cash as before, also with trend fp', () => {
+		const p = fresh();
+		sell(p);
+		expect(settlement(p)).toEqual([lr('GOTÓWKA', '2,45 PLN')]);
+		open(p, 245);
+		expect(ask(p, 'trend|to245|fp300|').text).toBe('trend|#');
+		expect(settlement(p)).toEqual([lr('GOTÓWKA', '2,45 PLN')]);
+	});
+
+	test('several forms print in the order sent; na replaces the label except for cash (p. 314, note 2)', () => {
+		const p = fresh();
+		open(p, 1000);
+		expect(ask(p, 'trpayment|ty2|wa300|naVisa|').text).toBe('trpayment|#');
+		expect(ask(p, 'trpayment|ty3|wa200|').text).toBe('trpayment|#');
+		expect(ask(p, 'trpayment|ty0|wa500|naNie drukuj|').text).toBe('trpayment|#');
+		expect(ask(p, 'trend|to1000|fp1000|').text).toBe('trend|#');
+		expect(settlement(p)).toEqual([lr('Visa', '3,00 PLN'), lr('CZEK', '2,00 PLN'), lr('GOTÓWKA', '5,00 PLN')]);
+	});
+
+	test('p. 325, note 5: payments above the amount without re give the change automatically', () => {
+		const p = fresh();
+		open(p);
+		ask(p, 'trpayment|ty0|wa500|');
+		expect(ask(p, 'trend|to200|').text).toBe('trend|#');
+		expect(settlement(p)).toEqual([lr('GOTÓWKA', '5,00 PLN'), lr('RESZTA GOTÓWKA', '3,00 PLN')]);
+	});
+
+	test('trpayment needs a transaction with a line (?2005, ?2060 — wybór)', () => {
+		const p = fresh();
+		expect(ask(p, 'trpayment|ty2|wa100|').text).toBe('trpayment|?2005#');
+		ask(p, 'trinit|');
+		expect(ask(p, 'trpayment|ty2|wa100|').text).toBe('trpayment|?2060#');
+	});
+
+	test('field validation: type, amount, name length, flag (p. 314, 441–450)', () => {
+		const p = fresh();
+		open(p);
+		expect(ask(p, 'trpayment|wa100|').text).toBe('ERR|er2|cmtrpayment|fdty|#');
+		expect(ask(p, 'trpayment|ty2|').text).toBe('ERR|er2|cmtrpayment|fdwa|#');
+		expect(ask(p, 'trpayment|tyx|wa100|').text).toBe('ERR|er3|cmtrpayment|fdty|#');
+		expect(ask(p, 'trpayment|ty2|wa1,5|').text).toBe('ERR|er3|cmtrpayment|fdwa|#');
+		expect(ask(p, 'trpayment|ty2|wa100|rex|').text).toBe('ERR|er3|cmtrpayment|fdre|#');
+		expect(ask(p, `trpayment|ty2|wa100|na${'a'.repeat(26)}|`).text).toBe('ERR|er10|cmtrpayment|fdna|#');
+		expect(ask(p, 'trpayment|ty1|wa100|').text).toBe('trpayment|?2705#'); // 1 = waluta, uwaga 1
+		expect(ask(p, 'trpayment|ty9|wa100|').text).toBe('trpayment|?2705#');
+		expect(ask(p, 'trpayment|ty2|wa0|').text).toBe('trpayment|?1962#');
+		expect(ask(p, 'trpayment|ty2|wa10000000000|').text).toBe('trpayment|?1951#');
+		for (const ty of [0, 2, 3, 4, 5, 6, 7, 8]) {
+			expect(ask(p, `trpayment|ty${ty}|wa1|na${'a'.repeat(25)}|re0|`).text).toBe('trpayment|#');
+			ask(p, 'trpaymentcanc|');
+		}
+	});
+
+	test('payments cover the amount: another form is refused (?1953); change only once (?2094) and not above the payments (?1961)', () => {
+		const p = fresh();
+		open(p);
+		expect(ask(p, 'trpayment|ty0|wa300|re1|').text).toBe('trpayment|?1961#'); // nic jeszcze nie wpłacono
+		ask(p, 'trpayment|ty0|wa500|');
+		expect(ask(p, 'trpayment|ty2|wa100|').text).toBe('trpayment|?1953#');
+		expect(ask(p, 'trpayment|ty0|wa600|re1|').text).toBe('trpayment|?1961#');
+		expect(ask(p, 'trpayment|ty0|wa300|re1|').text).toBe('trpayment|#');
+		expect(ask(p, 'trpayment|ty0|wa1|re1|').text).toBe('trpayment|?2094#');
+		ask(p, 'trpaymentcanc|');
+		ask(p, 'trpayment|ty2|wa199|');
+		expect(ask(p, 'trpayment|ty2|wa1|').text).toBe('trpayment|#'); // 1 grosz do końca: jeszcze nie pokryte
+		expect(ask(p, 'trpayment|ty0|wa1|').text).toBe('trpayment|?1953#'); // pokryte co do grosza
+	});
+
+	test('trend checks fp and re against the forms sent (?2808, ?2809) and the amount (?2054)', () => {
+		const p = fresh();
+		open(p);
+		ask(p, 'trpayment|ty2|wa500|');
+		ask(p, 'trpayment|ty0|wa300|re1|');
+		expect(ask(p, 'trend|to200|fp400|re300|').text).toBe('trend|?2808#');
+		expect(ask(p, 'trend|to200|fp500|re200|').text).toBe('trend|?2809#');
+		expect(p.snapshot().transaction).toEqual({ lines: 1, total: 200 }); // odmowa nie zamyka transakcji
+		expect(ask(p, 'trend|to200|').text).toBe('trend|#'); // fp i re opcjonalne
+
+		open(p);
+		ask(p, 'trpayment|ty2|wa100|');
+		expect(ask(p, 'trend|to200|fp100|').text).toBe('trend|?2054#'); // uwaga 3
+		ask(p, 'trpaymentcanc|');
+		ask(p, 'trpayment|ty2|wa500|');
+		ask(p, 'trpayment|ty0|wa400|re1|'); // 500 − 400 < 200: reszta za duża
+		expect(ask(p, 'trend|to200|').text).toBe('trend|?2054#');
+		ask(p, 'trpaymentdelete|ty0|wa400|re1|');
+		ask(p, 'trpayment|ty0|wa100|re1|'); // 500 − 100 > 200: reszta za mała (uwaga 4)
+		expect(ask(p, 'trend|to200|').text).toBe('trend|?2809#');
+	});
+
+	test('trpaymentdelete removes one matching form, trpaymentcanc all (p. 316, 320)', () => {
+		const p = fresh();
+		open(p);
+		expect(ask(p, 'trpaymentdelete|ty2|wa500|').text).toBe('trpaymentdelete|?2063#'); // wybór: nie ma czego usunąć
+		ask(p, 'trpayment|ty2|wa500|naKarta|');
+		expect(ask(p, 'trpaymentdelete|ty2|wa500|').text).toBe('trpaymentdelete|?2063#'); // inna nazwa
+		expect(ask(p, 'trpaymentdelete|ty2|wa500|naKarta|').text).toBe('trpaymentdelete|#');
+		expect(ask(p, 'trend|to200|fp500|').text).toBe('trend|#'); // brak form → jak bez trpayment
+		expect(settlement(p)).toEqual([lr('GOTÓWKA', '2,00 PLN')]);
+
+		open(p);
+		ask(p, 'trpayment|ty2|wa100|');
+		ask(p, 'trpayment|ty0|wa100|');
+		expect(ask(p, 'trpaymentcanc|').text).toBe('trpaymentcanc|#');
+		expect(ask(p, 'trend|to200|').text).toBe('trend|#');
+		expect(settlement(p)).toEqual([lr('GOTÓWKA', '2,00 PLN')]);
+		expect(ask(p, 'trpaymentcanc|').text).toBe('trpaymentcanc|?2005#');
+		expect(ask(p, 'trpaymentdelete|ty2|wa1|').text).toBe('trpaymentdelete|?2005#');
+	});
+
+	test('prncancel and reset drop the forms; the next receipt starts clean', () => {
+		const q = fresh();
+		open(q);
+		ask(q, 'trpayment|ty2|wa200|');
+		q.reset();
+		expect(q.snapshot().transaction).toBeNull();
+		expect(ask(q, 'trpayment|ty2|wa200|').text).toBe('trpayment|?2005#');
+		const p = fresh();
+		open(p);
+		ask(p, 'trpayment|ty2|wa200|');
+		ask(p, 'prncancel|');
+		open(p);
+		expect(ask(p, 'trend|to200|').text).toBe('trend|#');
+		expect(settlement(p)).toEqual([lr('GOTÓWKA', '2,00 PLN')]);
+	});
+
+	test('the shared scenario client pays by card through trpayment (S1 „forma płatności"), with change when over', async () => {
+		const cases: [{ card: number; cash?: number }, string[]][] = [
+			[{ card: 500, cash: 400 }, [lr('KARTA', '5,00 PLN'), lr('GOTÓWKA', '4,00 PLN')]],
+			[{ card: 500, cash: 800 }, [lr('KARTA', '5,00 PLN'), lr('GOTÓWKA', '8,00 PLN'), lr('RESZTA GOTÓWKA', '4,00 PLN')]],
+			[{ card: 900 }, [lr('KARTA', '9,00 PLN')]]
+		];
+		for (const [payment, expected] of cases) {
+			const rig = await createRig(NOW);
+			try {
+				await rig.client.connect();
+				await rig.client.open();
+				await rig.client.line({ name: 'Chleb', qty: '2', slot: 1, price: 450 });
+				expect(await rig.client.commit(900, payment)).toEqual({ ok: true });
+				const lines = rig.tape().at(-1)!.lines;
+				expect(lines.slice(lines.indexOf('ROZLICZENIE PŁATNOŚCI') + 1, -3)).toEqual(expected);
+			} finally {
+				rig.stop();
+			}
+		}
+	});
+
+	test('p. 100 is silent about eclastdocnoget in an open transaction: it answers, the number moves only at trend (wybór)', () => {
+		const p = fresh();
+		sell(p);
+		open(p);
+		ask(p, 'trpayment|ty2|wa200|');
+		expect(ask(p, 'eclastdocnoget|ty0|').text).toBe('eclastdocnoget|di1|#');
+		expect(ask(p, 'eclastdocnoget|').text).toBe('eclastdocnoget|di1|#');
+		ask(p, 'trend|to200|');
+		expect(ask(p, 'eclastdocnoget|ty0|').text).toBe('eclastdocnoget|di2|#');
 	});
 });
 

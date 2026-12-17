@@ -36,7 +36,7 @@ ELZAB_EMULATOR_READY printer=127.0.0.1:53203 web=http://127.0.0.1:53186/?device=
 
 | Katalog | Protokół | Dokument | Opis rozkazów |
 |---|---|---|---|
-| `src/posnet` | POSNET Online (ramka `STX … #CRC ETX`) | `posnet-pot-i-dev-37.pdf` | komentarze w `src/posnet/printer.ts` |
+| `src/posnet` | POSNET Online (ramka `STX … #CRC ETX`) | `posnet-pot-i-dev-37.pdf` | komentarze w `src/posnet/printer.ts`, [docs/posnet.md](docs/posnet.md) |
 | `src/thermal` | Novitus Thermal, „protokół klasyczny” (`ESC P … ESC \`, suma XOR) | `novitus-113-online.pdf` | [docs/thermal.md](docs/thermal.md) |
 | `src/elzab` | ELZAB ElzabSTX, drukarki online (`STX … FS … CRC16 ETX`, CRC-16/ARC) | `elzab-stx-drukarki.pdf`, `elzab-stx-podstawy.pdf`, `elzab-drukarki-online.pdf` | [docs/elzab.md](docs/elzab.md) |
 | `src/noviapi` | Novitus NoviAPI 1.0.4 (REST/JSON po HTTP, token JWT, kolejka rozkazów) | `noviapi.json` | [docs/noviapi.md](docs/noviapi.md) — także awarie |

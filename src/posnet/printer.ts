@@ -54,7 +54,18 @@ const E = {
 	TR_FLD_TOTAL_ZERO: 2009,
 	TRNS_MODE: 2038, // ERR_TRNS_MODE „Urządzenie w trybie transakcji"
 	TR_NO_MEM: 2052,
-	TR_END_PAYMENT: 2054, // „Formy płatności nie pokrywają kwoty do zapłaty"
+	TR_END_PAYMENT: 2054, // „Formy płatności nie pokrywają kwoty do zapłaty lub reszty"
+	TR_BAD_STATE: 2060, // ERR_TR_BAD_STATE „Błędny stan transakcji"
+	PF_OVR: 1951, // ERR_TR_PF_OVR „Wpłata formą płatności przekracza max. wpłatę"
+	PF_SUM_OVR: 1952, // ERR_TR_PF_SUM_OVR
+	PAYMENT_OVR: 1953, // ERR_PAYMENT_OVR „Formy płatności pokrywają już do zapłaty"
+	CHANGE_OVR: 1954, // ERR_TR_CHANGE_OVR „Wpłata reszty przekracza max. wpłatę"
+	PF_REST_TOO_BIG: 1961, // „Wpłata reszty zbyt duża"
+	PF_ZERO: 1962, // „Wpłata formą płatności wartości 0"
+	CHANGE_EXIST: 2094, // ERR_TR_CHANGE_EXIST „Występuje forma płatności jako reszta"
+	PF_TYPE: 2705, // ERR_PF_TYPE „Błędny identyfikator typu formy płatności"
+	ENDPAYMENT_VERIFY: 2808, // „Błąd weryfikacji wartości wpłaconych form płatności"
+	ENDCHANGE_VERIFY: 2809, // „Błąd weryfikacji wartości reszt"
 	PAR: 2063, // ERR_PAR „Błąd parametru"
 	EMPTY_TXT: 2056,
 	TR_TOT_OVR: 1957,
@@ -131,6 +142,9 @@ const POSNET_CONTROLS: Control[] = [
 export type Reply = { frame: Uint8Array | null; delayMs: number; close: boolean };
 
 type Line = { name: string; slot: number; price: number; qty: number; total: number };
+/** Forma płatności z `trpayment` (s. 314); `change` = flaga `re` (wypłata reszty). */
+type Payment = { ty: number; wa: number; na: string; change: boolean };
+type Tx = { lines: Line[]; payments: Payment[] };
 type DailyEntry = { no: number; date: string; from: string; to: string; totals: Totals };
 
 // Bufor `rpt` (s. 93): 32 odpowiedzi i 1 KiB; wielkość liczona długością ramki,
@@ -138,6 +152,20 @@ type DailyEntry = { no: number; date: string; from: string; to: string; totals: 
 const RPT_COUNT = 32;
 const RPT_BYTES = 1024;
 const MAX_LINES = 500; // trinit, uwaga 1 (s. 275)
+// wybór: s. 441+ nazywa błędy „max. wpłata", ale limitu nie podaje; bierzemy ten sam co dla sumy paragonu.
+const MAX_PAYMENT = 9_999_999_999;
+// Typy z `trpayment` (s. 314); 1 (waluta) odpada — uwaga 1 tamże. Z wydruku (s. 315) pochodzą tylko
+// „GOTÓWKA" i „KARTA", pozostałe nazwy to wybór emulatora.
+const PAYMENT_LABELS: Record<number, string> = {
+	0: 'GOTÓWKA',
+	2: 'KARTA',
+	3: 'CZEK',
+	4: 'BON',
+	5: 'KREDYT',
+	6: 'INNA',
+	7: 'VOUCHER',
+	8: 'PRZELEW'
+};
 
 
 class Refuse extends Error {
@@ -156,7 +184,7 @@ export class Printer implements Device {
 	private log_: Journal;
 	private tape_ = new Tape();
 	vat: number[] = [];
-	tx: { lines: Line[] } | null = null;
+	tx: Tx | null = null;
 	totals: Totals = emptyTotals();
 	periodStart = '';
 	dailyReports: DailyEntry[] = [];
@@ -380,7 +408,7 @@ export class Printer implements Device {
 				if (p.params.has('bm')) parseBool(p.params.get('bm')!, 'bm');
 				if (this.tx) throw new Refuse(E.TRNS_MODE); // wybór: transakcja już otwarta
 				if (this.vat.every((v) => v === INACTIVE)) throw new Refuse(E.NO_VAT);
-				this.tx = { lines: [] };
+				this.tx = { lines: [], payments: [] };
 				return [];
 			}
 		},
@@ -388,6 +416,17 @@ export class Printer implements Device {
 		trline: {
 			params: ['na', 'vt', 'pr', 'st', 'wa', 'il', 'op', 'jm', 'rd', 'rn', 'rp', 'rw', 'np', 'nc'],
 			run: (p) => this.trline(p)
+		},
+		// s. 314–316, 320: tylko w otwartej transakcji; trpaymentcurr (waluty) poza emulacją.
+		trpayment: { params: ['ty', 'wa', 'na', 're'], run: (p) => this.trpayment(p) },
+		trpaymentdelete: { params: ['ty', 'wa', 'na', 're'], run: (p) => this.trpaymentdelete(p) },
+		trpaymentcanc: {
+			params: [],
+			run: () => {
+				if (!this.tx) throw new Refuse(E.NO_TRNS_MODE);
+				this.tx.payments = [];
+				return [];
+			}
 		},
 		// s. 325
 		trend: { params: ['to', 'op', 'om', 'fp', 're', 'fe'], run: (p, now) => this.trend(p, now) },
@@ -478,19 +517,88 @@ export class Printer implements Device {
 		return [];
 	}
 
+	/** Transakcja, w której wolno przesyłać formy płatności: otwarta i z co najmniej jedną linią. */
+	private paymentTx(): Tx {
+		if (!this.tx) throw new Refuse(E.NO_TRNS_MODE);
+		// wybór: PDF nie podaje stanu, w którym trpayment jest dozwolony; formy płatności bez
+		// pozycji nie mają czego pokrywać, więc pusta transakcja to „błędny stan transakcji".
+		if (this.tx.lines.length === 0) throw new Refuse(E.TR_BAD_STATE);
+		return this.tx;
+	}
+
+	/** Pola `ty`/`wa`/`na`/`re` wspólne dla trpayment i trpaymentdelete (s. 314, 316). */
+	private paymentFields(p: Ok): Payment {
+		const need = (n: string) => {
+			const v = p.params.get(n);
+			if (v === undefined) throw new FieldError(PROTO.MANDATORY_FIELDS, n);
+			return v;
+		};
+		const ty = parseNum(need('ty'), 'ty');
+		const wa = parseAmount(need('wa'), 'wa');
+		const na = p.params.get('na') ?? '';
+		if (na.length > 25) throw new FieldError(PROTO.DATA_LENGTH, 'na'); // s. 314: do 25 znaków
+		const change = p.params.has('re') ? parseBool(p.params.get('re')!, 're') : false;
+		if (!(ty in PAYMENT_LABELS)) throw new Refuse(E.PF_TYPE); // waluta (1) też: uwaga 1
+		return { ty, wa, na, change };
+	}
+
+	private trpayment(p: Ok): string[] {
+		const pay = this.paymentFields(p);
+		const tx = this.paymentTx();
+		if (pay.wa === 0) throw new Refuse(E.PF_ZERO);
+		const { paid, change } = settle(tx.payments);
+		const due = tx.lines.reduce((s, l) => s + l.total, 0);
+		if (pay.change) {
+			// wybór: kolejność przesyłania PDF nie określa; przykład (s. 314) daje reszty po wpłacie,
+			// więc reszta większa od dotychczasowych wpłat to „zbyt duża", a druga reszta — „występuje jako reszta".
+			if (change > 0) throw new Refuse(E.CHANGE_EXIST);
+			if (pay.wa > MAX_PAYMENT) throw new Refuse(E.CHANGE_OVR);
+			if (pay.wa > paid) throw new Refuse(E.PF_REST_TOO_BIG);
+		} else {
+			if (pay.wa > MAX_PAYMENT) throw new Refuse(E.PF_OVR);
+			if (paid - change >= due) throw new Refuse(E.PAYMENT_OVR);
+			if (paid + pay.wa > MAX_PAYMENT) throw new Refuse(E.PF_SUM_OVR);
+		}
+		tx.payments.push(pay);
+		return [];
+	}
+
+	private trpaymentdelete(p: Ok): string[] {
+		const pay = this.paymentFields(p);
+		const tx = this.paymentTx();
+		// wybór: PDF nie mówi, co po usunięciu formy, której nie przesłano; to „błąd parametru".
+		const i = tx.payments.findIndex((x) => x.ty === pay.ty && x.wa === pay.wa && x.na === pay.na && x.change === pay.change);
+		if (i < 0) throw new Refuse(E.PAR);
+		tx.payments.splice(i, 1);
+		return [];
+	}
+
 	private trend(p: Ok, now: Date): string[] {
 		const amount = (n: string) => (p.params.has(n) ? parseAmount(p.params.get(n)!, n) : null);
 		const to = amount('to');
 		const fp = amount('fp');
 		amount('op');
 		amount('om');
-		amount('re');
+		const re = amount('re');
 		if (p.params.has('fe')) parseBool(p.params.get('fe')!, 'fe');
 		if (!this.tx) throw new Refuse(E.NO_TRNS_MODE);
 		if (this.tx.lines.length === 0) throw new Refuse(E.TR_EMPTY);
 		const sum = this.tx.lines.reduce((s, l) => s + l.total, 0);
 		if (to !== null && to !== sum) throw new Refuse(E.ENDTOT_VERIFY); // s. 325, uwaga 1
-		if (fp !== null && fp < sum) throw new Refuse(E.TR_END_PAYMENT); // s. 325, uwaga 3
+		const { paid, change } = settle(this.tx.payments);
+		let autoChange = 0;
+		if (this.tx.payments.length) {
+			if (fp !== null && fp !== paid) throw new Refuse(E.ENDPAYMENT_VERIFY); // s. 325, uwaga 2
+			if (re !== null && re !== change) throw new Refuse(E.ENDCHANGE_VERIFY); // s. 325, uwaga 2
+			if (paid < sum) throw new Refuse(E.TR_END_PAYMENT); // uwaga 3
+			if (change > 0 && paid - change !== sum) {
+				// uwaga 4: FORMY − RESZTA = DO_ZAPŁATY; za duża reszta zostawia należność niepokrytą.
+				throw new Refuse(paid - change < sum ? E.TR_END_PAYMENT : E.ENDCHANGE_VERIFY);
+			}
+			if (change === 0) autoChange = paid - sum; // uwaga 5
+		} else if (fp !== null && fp < sum) {
+			throw new Refuse(E.TR_END_PAYMENT); // uwaga 3, bez trpayment: jak dotąd
+		}
 		this.requireMechanism();
 
 		const lines = this.tx.lines;
@@ -516,7 +624,7 @@ export class Printer implements Device {
 			lr('SUMA PLN', money(sum)),
 			DIVIDER,
 			'ROZLICZENIE PŁATNOŚCI',
-			lr('GOTÓWKA', `${money(sum)} PLN`),
+			...settlementLines(this.tx.payments, sum, autoChange),
 			...this.footer(String(this.totals.receipts).padStart(5, '0'), now)
 		];
 		this.print(seq, 'receipt', now, body);
@@ -666,6 +774,32 @@ export class Printer implements Device {
 	private print(seq: number, kind: string, now: Date, lines: string[]) {
 		this.tape_.print(seq, kind, now, lines);
 	}
+}
+
+/** Suma wpłat (re0) i suma reszt (re1) przesłanych `trpayment`. */
+function settle(payments: Payment[]) {
+	let paid = 0;
+	let change = 0;
+	for (const x of payments) {
+		if (x.change) change += x.wa;
+		else paid += x.wa;
+	}
+	return { paid, change };
+}
+
+// Nazwa `na` jest na wydruku tylko dla typów innych niż gotówka (s. 314, uwaga 2); że zastępuje
+// nazwę typu, a nie do niej dopisuje się, to wybór emulatora (PDF pokazuje tylko „KARTA").
+const formLabel = (x: Payment) => (x.ty !== 0 && x.na ? x.na : PAYMENT_LABELS[x.ty]);
+
+/** Sekcja „ROZLICZENIE PŁATNOŚCI" (s. 315): wpłaty w kolejności przesłania, potem reszta. */
+function settlementLines(payments: Payment[], due: number, autoChange: number): string[] {
+	// Bez trpayment paragon jest rozliczony gotówką co do grosza, jak przed obsługą form.
+	if (payments.length === 0) return [lr('GOTÓWKA', `${money(due)} PLN`)];
+	return [
+		...payments.filter((x) => !x.change).map((x) => lr(formLabel(x), `${money(x.wa)} PLN`)),
+		...payments.filter((x) => x.change).map((x) => lr(`RESZTA ${formLabel(x)}`, `${money(x.wa)} PLN`)),
+		...(autoChange > 0 ? [lr('RESZTA GOTÓWKA', `${money(autoChange)} PLN`)] : [])
+	];
 }
 
 function lastDayOfMonth(month: string): number {
