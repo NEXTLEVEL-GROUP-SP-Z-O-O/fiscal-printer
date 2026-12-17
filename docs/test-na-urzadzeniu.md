@@ -1,0 +1,82 @@
+# Test na prawdziwej drukarce — lista do odhaczenia
+
+Te same scenariusze, które symulator sprawdza automatycznie (`src/core/scenarios.test.ts`).
+Tu wykonuje je człowiek na prawdziwej drukarce, z programu sprzedaży. Przy każdym kroku
+zapisz, co się stało, i porównaj z „Powinno”. Inny wynik niż w symulatorze to najcenniejsza
+informacja — opisz go dokładnie (zdjęcie wydruku, komunikat na ekranie, godzina).
+
+**Przed startem**
+
+- [ ] Drukarka w trybie szkoleniowym albo testowym, jeśli to możliwe. Każdy paragon na
+      drukarce po fiskalizacji jest prawdziwym dokumentem sprzedaży.
+- [ ] Zapisz: model, numer unikatowy, wersję oprogramowania (z wydruku konfiguracji).
+- [ ] Zapisz stawki PTU zaprogramowane w drukarce.
+- [ ] Program sprzedaży połączony z drukarką (adres i port wpisane, test połączenia przechodzi).
+
+## S1 — paragon
+
+- [ ] Paragon z jedną pozycją. **Powinno:** wydruk z jedną pozycją, suma się zgadza.
+- [ ] Paragon z kilkoma pozycjami w różnych stawkach (np. 23%, 8%, 5%) i jedną zwolnioną.
+      **Powinno:** każda stawka ma osobny wiersz podatku; suma jak w programie co do grosza.
+- [ ] Pozycja z polskimi literami w nazwie (np. „Jabłka żółte”). **Powinno:** litery
+      wydrukowane poprawnie, bez znaków zapytania.
+- [ ] Pozycja z ilością ułamkową (np. 1,5 kg po 3,99). **Powinno:** wartość 5,99.
+- [ ] Pozycja z rabatem (np. 10%). **Powinno:** wiersz rabatu, wartość po rabacie.
+- [ ] Płatność kartą (i część gotówką). **Powinno:** forma płatności i reszta na wydruku.
+
+## S2 — anulowanie
+
+- [ ] Rozpocznij paragon i anuluj, zanim dodasz pozycję. **Powinno:** nic się nie drukuje.
+- [ ] Dodaj pozycję i anuluj. **Powinno:** wydruk z napisem o anulowaniu.
+- [ ] Dodaj kilka pozycji i anuluj tuż przed zatwierdzeniem. **Powinno:** jak wyżej.
+- [ ] Zaraz potem zwykły paragon. **Powinno:** drukuje się normalnie.
+- [ ] Na raporcie dobowym (S3) liczba anulowanych zgadza się z liczbą prób.
+
+## S3 — raporty
+
+- [ ] Raport dobowy po sprzedaży. **Powinno:** sumy jak w programie; potem liczniki od zera.
+- [ ] Drugi raport dobowy bez sprzedaży, tego samego dnia. **Powinno:** odmowa (zapisz
+      komunikat i kod błędu z programu).
+- [ ] Raport miesięczny za poprzedni, zamknięty miesiąc. **Powinno:** suma raportów dobowych.
+
+## S4 — zerwane połączenie
+
+- [ ] Odłącz kabel sieciowy (albo wyłącz Wi-Fi komputera) przed rozpoczęciem paragonu,
+      podłącz, wydrukuj paragon. **Powinno:** jeden paragon.
+- [ ] Rozpocznij paragon, dodaj pozycję, odłącz kabel, podłącz. Program ma rozpoznać
+      niedokończony paragon i go dokończyć albo anulować. **Powinno:** dokładnie jeden
+      wydrukowany paragon (ewentualnie jeden anulowany).
+- [ ] Odłącz kabel w chwili zatwierdzania (tuż po kliknięciu „Drukuj”). Podłącz.
+      **Powinno:** program sam ustala, czy paragon wyszedł, i **nie drukuje go drugi raz**.
+      Policz paragony na taśmie.
+
+## S5 — brak papieru
+
+- [ ] Wyjmij papier przed paragonem i spróbuj drukować. **Powinno:** czytelny komunikat
+      w programie, nic się nie drukuje; po włożeniu papieru paragon przechodzi raz.
+- [ ] Wyjmij papier w trakcie dodawania pozycji. **Powinno:** jak wyżej, bez podwójnego paragonu.
+- [ ] Wyjmij papier tuż przed zatwierdzeniem. **Powinno:** komunikat; po włożeniu papieru
+      paragon kończy się raz. Zapisz, czy drukarka sama anulowała paragon.
+
+## S6 — odmowy
+
+- [ ] Sprzedaż w stawce, której drukarka nie ma (nieaktywnej). **Powinno:** odmowa z komunikatem.
+- [ ] Cena 0. **Powinno:** odmowa.
+- [ ] Zmień w programie sumę tak, by nie zgadzała się z pozycjami (jeśli program na to
+      pozwala w trybie testowym). **Powinno:** odmowa, paragon dalej otwarty albo anulowany.
+- [ ] Przy wolnej sieci (albo dużym paragonie) program czeka na odpowiedź i nie wysyła
+      drugi raz. **Powinno:** jeden paragon.
+- [ ] Nieznany rozkaz, zła suma kontrolna, rozkaz w kawałkach — tego człowiek nie wywoła;
+      sprawdza to symulator. Odhacz tylko, jeśli program ma tryb diagnostyczny.
+
+## S7 — numer paragonu i stawki
+
+- [ ] Zapisz numer ostatniego paragonu z wydruku, wydrukuj dwa paragony. **Powinno:** numery
+      rosną o jeden; program pokazuje ten sam numer co wydruk.
+- [ ] Odczyt stawek w programie zgadza się z wydrukiem konfiguracji drukarki.
+
+## Po teście
+
+- [ ] Raport dobowy na koniec dnia.
+- [ ] Zdjęcia wydruków i notatki dołączone do zgłoszenia.
+- [ ] Każda różnica względem symulatora wpisana jako osobny punkt.

@@ -2,6 +2,9 @@
 // s. 11–15): CRC16, CP1250, budowa i rozbiór ramek, strumień bajtów z gniazda.
 // Wszystko wynika ze specyfikacji PDF, NIE ze sterownika Front Desku
 // (`apps/frontdesk/lib/services/fiscal/`) — rozjazdy wypisuje docs/fiscal-printing.md.
+import { decodeCp1250, encodeCp1250 } from '../core/codepage.ts';
+
+export { decodeCp1250, encodeCp1250 };
 
 export const STX = 0x02;
 export const ETX = 0x03;
@@ -23,34 +26,6 @@ export function crc16(bytes: ArrayLike<number>): number {
 		}
 	}
 	return crc;
-}
-
-// Bajty 0x80–0xFF Windows-1250 (Bun nie zna tej etykiety w TextDecoder);
-// bajty niezdefiniowane w stronie kodowej dają U+FFFD.
-const CP1250_HIGH =
-	'€�‚�„…†‡�‰Š‹ŚŤŽŹ�‘’“”•–—�™š›śťžź ˇ˘Ł¤Ą¦§¨©Ş«¬­®Ż°±˛ł´µ¶·¸ąş»Ľ˝ľżŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢßŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙';
-
-export function decodeCp1250(bytes: ArrayLike<number>): string {
-	let out = '';
-	for (let i = 0; i < bytes.length; i++) {
-		const b = bytes[i];
-		out += b < 0x80 ? String.fromCharCode(b) : CP1250_HIGH[b - 0x80];
-	}
-	return out;
-}
-
-/** Odpowiedzi emulatora są ASCII; znak spoza CP1250 daje `?` jak w sterowniku. */
-export function encodeCp1250(text: string): number[] {
-	const out: number[] = [];
-	for (const ch of text) {
-		const cp = ch.codePointAt(0)!;
-		if (cp < 0x80) out.push(cp);
-		else {
-			const idx = CP1250_HIGH.indexOf(ch);
-			out.push(idx >= 0 && ch !== '�' ? idx + 0x80 : 0x3f);
-		}
-	}
-	return out;
 }
 
 /** `STX content # CRC16 ETX`; CRC to cztery znaki hex, wielkie litery. */

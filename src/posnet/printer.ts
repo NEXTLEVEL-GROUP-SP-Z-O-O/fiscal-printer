@@ -17,6 +17,28 @@ import {
 	showBytes,
 	type Parsed
 } from './protocol.ts';
+import { Journal, type JournalEntry } from '../core/journal.ts';
+import { BANNER, DIVIDER, Tape, center, fmtDate, fmtDateTime, lr, money, pad2, type TapeDoc } from '../core/tape.ts';
+import {
+	EXEMPT,
+	INACTIVE,
+	LETTERS,
+	SLOTS,
+	addTotals,
+	defaultVat,
+	emptyTotals,
+	parseVatInputs,
+	rateText,
+	receiptCounters,
+	saleLabel,
+	salesBlock,
+	taxOf,
+	vatLabel,
+	type Totals
+} from '../core/vat.ts';
+import { pickTyped, type Control, type Device, type DeviceView } from '../core/web.ts';
+
+export type { JournalEntry, TapeDoc };
 
 /** Numery błędów poleceń z tabeli „Błędy poleceń" (s. 441–450). */
 const E = {
@@ -78,47 +100,45 @@ export const NO_FAULTS: Faults = {
 	offline: false
 };
 
+const POSNET_CONTROLS: Control[] = [
+	{
+		key: 'mechanism',
+		label: 'Mechanizm (sprn) — druk odmawia, gdy ≠ brak błędu',
+		type: 'select',
+		group: 'fault',
+		numeric: true,
+		options: Object.entries(MECHANISM_CODES).map(([code, label]) => [code, `${code} — ${label}`])
+	},
+	{ key: 'refuseCommand', label: 'Odmów rozkazu', type: 'text', group: 'fault', placeholder: 'np. trend' },
+	{ key: 'refuseCode', label: 'Kodem', type: 'number', group: 'fault', min: 1, max: 9999 },
+	{ key: 'delaySeconds', label: 'Opóźnienie [s]', type: 'number', group: 'fault', min: 0, max: 120, step: 0.5 },
+	{ key: 'silentAfterTrend', label: 'Cisza po trend (paragon wydrukowany, brak odpowiedzi)', type: 'checkbox', group: 'fault' },
+	{ key: 'dropAfterTrend', label: 'Zerwanie połączenia po trend', type: 'checkbox', group: 'fault' },
+	{ key: 'offline', label: 'Nie mówi Online (cisza na każdą ramkę i OPS)', type: 'checkbox', group: 'fault' },
+	{
+		key: 'badCrc',
+		label: 'Zły CRC w odpowiedzi',
+		type: 'select',
+		group: 'fault',
+		options: [
+			['off', 'wyłączony'],
+			['all', 'każda odpowiedź'],
+			['trend', 'tylko odpowiedź na trend']
+		]
+	}
+];
+
 export type Reply = { frame: Uint8Array | null; delayMs: number; close: boolean };
 
-export type JournalEntry = { at: string; conn: number; kind: 'rx' | 'tx' | 'info'; text: string };
-export type TapeDoc = { seq: number; kind: string; at: string; lines: string[] };
-
 type Line = { name: string; slot: number; price: number; qty: number; total: number };
-type Totals = {
-	gross: number[];
-	tax: number[];
-	receipts: number;
-	cancelledCount: number;
-	cancelledSum: number;
-};
 type DailyEntry = { no: number; date: string; from: string; to: string; totals: Totals };
 
-const SLOTS = 7;
-const INACTIVE = 10100;
-const EXEMPT = 10000;
-const LETTERS = 'ABCDEFG';
-const WIDTH = 40;
-const TAPE_CAP = 100;
-const JOURNAL_CAP = 400;
 // Bufor `rpt` (s. 93): 32 odpowiedzi i 1 KiB; wielkość liczona długością ramki,
 // bo wewnętrznej reprezentacji urządzenia specyfikacja nie podaje.
 const RPT_COUNT = 32;
 const RPT_BYTES = 1024;
 const MAX_LINES = 500; // trinit, uwaga 1 (s. 275)
 
-const emptyTotals = (): Totals => ({
-	gross: Array(SLOTS).fill(0),
-	tax: Array(SLOTS).fill(0),
-	receipts: 0,
-	cancelledCount: 0,
-	cancelledSum: 0
-});
-
-const pad2 = (n: number) => String(n).padStart(2, '0');
-const fmtDate = (d: Date) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-const fmtDateTime = (d: Date) => `${fmtDate(d)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-const money = (minor: number) => `${Math.trunc(minor / 100)},${pad2(minor % 100)}`;
-const rateText = (hundredths: number) => `${Math.trunc(hundredths / 100)},${pad2(hundredths % 100)}`;
 
 class Refuse extends Error {
 	constructor(public code: number) {
@@ -129,10 +149,12 @@ class Refuse extends Error {
 type Ok = Extract<Parsed, { ok: true }>;
 type Exec = (p: Ok, now: Date) => string[] | Uint8Array;
 
-export class Printer {
+export class Printer implements Device {
+	readonly id = 'posnet';
+	readonly title = 'POSNET Online';
 	faults: Faults = { ...NO_FAULTS };
-	journal: JournalEntry[] = [];
-	tape: TapeDoc[] = [];
+	private log_: Journal;
+	private tape_ = new Tape();
 	vat: number[] = [];
 	tx: { lines: Line[] } | null = null;
 	totals: Totals = emptyTotals();
@@ -150,13 +172,21 @@ export class Printer {
 		private now: () => Date = () => new Date(),
 		public info: { host: string; port: number } = { host: '127.0.0.1', port: 0 }
 	) {
+		this.log_ = new Journal(now);
 		this.reset();
+	}
+
+	get journal(): JournalEntry[] {
+		return this.log_.entries;
+	}
+
+	get tape(): TapeDoc[] {
+		return this.tape_.docs;
 	}
 
 	/** Stan kasy jak po fabrycznym starcie; awarie i dziennik zostają. */
 	reset() {
-		// A 23 / B 8 / C 5 / D 0 / E–F nieaktywne / G zwolniona — układ z atrap sterownika.
-		this.vat = [2300, 800, 500, 0, INACTIVE, INACTIVE, EXEMPT];
+		this.vat = defaultVat();
 		this.tx = null;
 		this.totals = emptyTotals();
 		this.dailyReports = [];
@@ -165,7 +195,7 @@ export class Printer {
 		this.lastDocByType = new Map();
 		this.lastDocSeq = 0;
 		this.lastDailyWasZero = false;
-		this.tape = [];
+		this.tape_.clear();
 		this.replies = [];
 		this.startedAt = fmtDateTime(this.now());
 		this.periodStart = this.startedAt;
@@ -173,25 +203,12 @@ export class Printer {
 	}
 
 	log(conn: number, kind: JournalEntry['kind'], text: string) {
-		const t = this.now();
-		const at = `${pad2(t.getHours())}:${pad2(t.getMinutes())}:${pad2(t.getSeconds())}.${String(t.getMilliseconds()).padStart(3, '0')}`;
-		this.journal.push({ at, conn, kind, text });
-		if (this.journal.length > JOURNAL_CAP) this.journal.splice(0, this.journal.length - JOURNAL_CAP);
+		this.log_.log(conn, kind, text);
 	}
 
 	/** Ustawia stawki z pól strony: liczba 0–99,99, `zw` (zwolniona) albo puste/`-` (nieaktywna). */
 	setVat(inputs: string[]) {
-		if (inputs.length !== SLOTS) throw new Error('Potrzeba siedmiu stawek (A–G).');
-		const next = inputs.map((raw, i) => {
-			const text = raw.trim().toLowerCase();
-			if (text === '' || text === '-') return INACTIVE;
-			if (text === 'zw') return EXEMPT;
-			const m = /^(\d{1,2})(?:[.,](\d{1,2}))?$/.exec(text);
-			if (!m) throw new Error(`Stawka ${LETTERS[i]}: wpisz liczbę 0–99,99, „zw" albo „-".`);
-			return Number(m[1]) * 100 + Number((m[2] ?? '').padEnd(2, '0') || 0);
-		});
-		if (next.every((v) => v === INACTIVE)) throw new Error('Nie można wyłączyć wszystkich stawek (vatset, s. 19).');
-		this.vat = next;
+		this.vat = parseVatInputs(inputs); // wszystkie nieaktywne odrzuca też vatset (s. 19)
 		this.log(0, 'info', `Stawki zmienione: ${this.vat.map((v, i) => `${LETTERS[i]}=${vatLabel(v)}`).join(' ')}`);
 	}
 
@@ -236,6 +253,53 @@ export class Printer {
 			tape: [...this.tape].reverse(),
 			journal: [...this.journal].reverse()
 		};
+	}
+
+	// ─── Strona (core/web.ts) ───────────────────────────────────────────────
+
+	view(): DeviceView {
+		const s = this.snapshot();
+		const c = s.counters;
+		return {
+			id: this.id,
+			title: this.title,
+			endpoint: `${this.info.host}:${this.info.port}`,
+			startedAt: this.startedAt,
+			counters:
+				`Paragony: ${c.receipts} · anulowane: ${c.cancelled} · raporty dobowe: ${c.dailyReports}` +
+				` · dokumenty w pamięci chronionej: ${c.documents}` +
+				(s.transaction ? ` · OTWARTA TRANSAKCJA (${s.transaction.lines} poz.)` : ''),
+			vat: s.vat,
+			controls: POSNET_CONTROLS,
+			values: { ...this.faults },
+			faultDefaults: { ...NO_FAULTS },
+			resetHint:
+				'Reset czyści taśmę, liczniki, raporty i transakcję, przywraca stawki A 23 / B 8 / C 5 / D 0 / G zw. Awarie i dziennik zostają.',
+			keys: [],
+			prompt: null,
+			tape: s.tape,
+			journal: s.journal
+		};
+	}
+
+	/** Pola z formularza strony; typy sprawdza `pickTyped`, wartości `setFaults`. */
+	applySettings(body: Record<string, unknown>) {
+		this.setFaults(
+			pickTyped<Faults>(body, {
+				mechanism: 'number',
+				refuseCommand: 'string',
+				refuseCode: 'number',
+				delaySeconds: 'number',
+				silentAfterTrend: 'boolean',
+				dropAfterTrend: 'boolean',
+				badCrc: 'string',
+				offline: 'boolean'
+			})
+		);
+	}
+
+	press(): void {
+		throw new Error('POSNET w emulacji nie ma klawiatury.');
 	}
 
 	/** Obsługuje zawartość jednej ramki (bajty między STX i ETX) z połączenia [conn]. */
@@ -503,8 +567,7 @@ export class Printer {
 			DIVIDER,
 			lr('WALUTA EWIDENCYJNA', 'PLN'),
 			DIVIDER,
-			lr('PARAGONY', String(entry.totals.receipts)),
-			lr('PARAGONY ANULOWANE', `${entry.totals.cancelledCount} / ${money(entry.totals.cancelledSum)}`),
+			...receiptCounters(entry.totals),
 			...this.footer('', now)
 		]);
 		this.totals = emptyTotals();
@@ -524,15 +587,7 @@ export class Printer {
 		const month = date.slice(0, 7); // dzień jest ignorowany (s. 216)
 		const reports = this.dailyReports.filter((r) => r.date.startsWith(month));
 		const sum = emptyTotals();
-		for (const r of reports) {
-			for (let i = 0; i < SLOTS; i++) {
-				sum.gross[i] += r.totals.gross[i];
-				sum.tax[i] += r.totals.tax[i];
-			}
-			sum.receipts += r.totals.receipts;
-			sum.cancelledCount += r.totals.cancelledCount;
-			sum.cancelledSum += r.totals.cancelledSum;
-		}
+		for (const r of reports) addTotals(sum, r.totals);
 		const seq = this.nextDoc(null); // okresowy nie ma typu w eclastdocnoget (s. 100) — tylko numer globalny
 		const detail = summary
 			? []
@@ -556,8 +611,7 @@ export class Printer {
 			DIVIDER,
 			...this.salesBlock(sum),
 			DIVIDER,
-			lr('PARAGONY', String(sum.receipts)),
-			lr('PARAGONY ANULOWANE', `${sum.cancelledCount} / ${money(sum.cancelledSum)}`),
+			...receiptCounters(sum),
 			...this.footer('', now)
 		]);
 		return [];
@@ -581,27 +635,16 @@ export class Printer {
 	// ─── Dokumenty ──────────────────────────────────────────────────────────
 
 	private taxOf(gross: number, slot: number) {
-		const rate = this.vat[slot];
-		return rate >= EXEMPT ? 0 : Math.round((gross * rate) / (10000 + rate));
+		return taxOf(gross, this.vat[slot]);
 	}
 
 	private saleLabel(slot: number, prefix: string) {
-		return this.vat[slot] === EXEMPT
-			? `SPRZEDAŻ ZWOLNIONA ${LETTERS[slot]}`
-			: `SPRZEDAŻ OPODATKOWANA ${prefix}${LETTERS[slot]}`;
+		return saleLabel(this.vat, slot, prefix);
 	}
 
 	/** Bloki sprzedaży i podatku raportu (s. 212): po jednym wierszu na aktywną stawkę. */
 	private salesBlock(t: Totals): string[] {
-		const active = [...Array(SLOTS).keys()].filter((i) => this.vat[i] !== INACTIVE);
-		const taxable = active.filter((i) => this.vat[i] < EXEMPT);
-		return [
-			...legend(active.map((i) => (this.vat[i] === EXEMPT ? `${LETTERS[i]} Zwolniona` : `PTU ${LETTERS[i]} ${vatLabel(this.vat[i]).replace('.', ',')}%`))),
-			...active.map((i) => lr(this.saleLabel(i, 'PTU '), money(t.gross[i]))),
-			...taxable.map((i) => lr(`KWOTA PTU ${LETTERS[i]}`, money(t.tax[i]))),
-			lr('ŁĄCZNA KWOTA PTU', money(t.tax.reduce((s, x) => s + x, 0))),
-			lr('ŁĄCZNA SPRZEDAŻ BRUTTO', money(t.gross.reduce((s, x) => s + x, 0)))
-		];
+		return salesBlock(this.vat, t);
 	}
 
 	private header(seq: number, title: string): string[] {
@@ -621,39 +664,11 @@ export class Printer {
 	}
 
 	private print(seq: number, kind: string, now: Date, lines: string[]) {
-		this.tape.push({ seq, kind, at: fmtDateTime(now), lines });
-		if (this.tape.length > TAPE_CAP) this.tape.splice(0, this.tape.length - TAPE_CAP);
+		this.tape_.print(seq, kind, now, lines);
 	}
-}
-
-const BANNER = center('NIEFISKALNY — EMULATOR');
-const DIVIDER = '- '.repeat(WIDTH / 2).trimEnd();
-
-function center(text: string): string {
-	const gap = Math.max(0, WIDTH - [...text].length);
-	return ' '.repeat(Math.floor(gap / 2)) + text;
-}
-
-/** Lewa i prawa kolumna w 40 znakach; za długa lewa jest obcinana. */
-function lr(left: string, right: string): string {
-	const l = [...left].slice(0, Math.max(0, WIDTH - [...right].length - 1)).join('');
-	return l + ' '.repeat(Math.max(1, WIDTH - [...l].length - [...right].length)) + right;
-}
-
-/** Legenda stawek jak na s. 212: po trzy pozycje w wierszu. */
-function legend(items: string[]): string[] {
-	const rows: string[] = [];
-	for (let i = 0; i < items.length; i += 3) rows.push(items.slice(i, i + 3).join('  '));
-	return rows;
 }
 
 function lastDayOfMonth(month: string): number {
 	const [y, m] = month.split('-').map(Number);
 	return new Date(y, m, 0).getDate();
-}
-
-function vatLabel(hundredths: number): string {
-	if (hundredths === INACTIVE) return '-';
-	if (hundredths === EXEMPT) return 'zw';
-	return rateText(hundredths).replace(/,00$/, '');
 }

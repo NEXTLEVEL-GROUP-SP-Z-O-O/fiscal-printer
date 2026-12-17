@@ -10,4 +10,4 @@ Dokumenty producentów nie są w repozytorium (prawa autorskie). Pobierz je tuta
 | `novitus-1.15.pdf` | Novitus, protokół klasyczny 1.15 | https://novitus.pl/file/get/695 |
 | `novitus-xml-108-online.pdf` | Novitus, protokół XML 1.08 online | https://point.novitus.pl/files/protokol-komunikacyjny-XML-1.08-ver-Online-PL.pdf |
 
-Brakuje: ELZAB (ElzabESC/ElzabSTX, strona producenta wymaga logowania) i Epson (brak publicznego dokumentu).
+ELZAB: dokumenty ElzabSTX/ElzabESC (`elzab-*.pdf`) pochodzą od producenta i wolno ich używać tylko wewnętrznie. Leżą lokalnie, nie w repozytorium.

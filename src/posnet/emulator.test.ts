@@ -15,7 +15,23 @@ import {
 	wrapFrame
 } from './protocol.ts';
 import { Printer } from './printer.ts';
-import { startEmulator } from './main.ts';
+import { startPosnet } from './server.ts';
+import { startWeb } from '../core/web.ts';
+
+/** Gniazdo POSNET i strona na losowych portach — jak `bun start --only posnet`. */
+function startEmulator() {
+	const tcp = startPosnet({ host: '127.0.0.1', port: 0 });
+	const web = startWeb({ host: '127.0.0.1', port: 0, lan: false, devices: [tcp.printer] });
+	return {
+		printer: tcp.printer,
+		printerPort: tcp.port,
+		webPort: web.port!,
+		stop: () => {
+			tcp.stop();
+			web.stop(true);
+		}
+	};
+}
 
 // Tablice crc16htab/crc16ltab z s. 12–13 specyfikacji i pętla z s. 13 — niezależny
 // wzorzec dla bitowego crc16() (te same bajty, inny algorytm).
@@ -473,7 +489,7 @@ describe('socket and page', () => {
 	}
 
 	test('a frame in two chunks, two glued, faults through the page', async () => {
-		const emu = startEmulator({ port: 0, web: 0, lan: false });
+		const emu = startEmulator();
 		try {
 			const c = await connect(emu.printerPort);
 			const frame = fr('vatget|');
@@ -493,18 +509,18 @@ describe('socket and page', () => {
 				fetch(base + path, { method: 'POST', headers: { origin: base, 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
 
 			// zerwanie po trend przez stronę
-			expect((await post('/api/faults', { dropAfterTrend: true })).status).toBe(200);
+			expect((await post('/api/posnet/settings', { dropAfterTrend: true })).status).toBe(200);
 			c.socket.write(new Uint8Array([...fr('trline|naX|vt0|pr100|'), ...fr('trend|to100|@0001|')]));
 			await c.closed;
 			expect(emu.printer.tape[0].kind).toBe('receipt');
-			expect((await (await fetch(base + '/api/state')).json()).tape).toHaveLength(1);
+			expect((await (await fetch(base + '/api/state?device=posnet')).json()).tape).toHaveLength(1);
 		} finally {
 			emu.stop();
 		}
 	});
 
 	test('the delay fault postpones the reply; later commands wait', async () => {
-		const emu = startEmulator({ port: 0, web: 0, lan: false });
+		const emu = startEmulator();
 		try {
 			emu.printer.setFaults({ delaySeconds: 0.4 });
 			const c = await connect(emu.printerPort);
@@ -521,7 +537,7 @@ describe('socket and page', () => {
 	});
 
 	test('OPS and bytes outside a frame go to the journal, with no reply', async () => {
-		const emu = startEmulator({ port: 0, web: 0, lan: false });
+		const emu = startEmulator();
 		try {
 			const c = await connect(emu.printerPort);
 			c.socket.write(new Uint8Array([DLE, STX, 0x01, 0x02, DLE, ETX, 0x06]));
@@ -537,7 +553,7 @@ describe('socket and page', () => {
 	});
 
 	test('page: CSP with a nonce, no innerHTML, POST only with Origin matching Host and JSON', async () => {
-		const emu = startEmulator({ port: 0, web: 0, lan: false });
+		const emu = startEmulator();
 		try {
 			const base = `http://127.0.0.1:${emu.webPort}`;
 			const page = await fetch(base + '/');
@@ -551,26 +567,26 @@ describe('socket and page', () => {
 
 			const body = JSON.stringify({ mechanism: 5 });
 			const json = { 'content-type': 'application/json' };
-			expect((await fetch(base + '/api/faults', { method: 'POST', headers: json, body })).status).toBe(403); // brak Origin
-			expect((await fetch(base + '/api/faults', { method: 'POST', headers: { ...json, origin: 'http://evil.example' }, body })).status).toBe(403);
-			expect((await fetch(base + '/api/faults', { method: 'POST', headers: { origin: base, 'content-type': 'text/plain' }, body })).status).toBe(415);
+			expect((await fetch(base + '/api/posnet/settings', { method: 'POST', headers: json, body })).status).toBe(403); // brak Origin
+			expect((await fetch(base + '/api/posnet/settings', { method: 'POST', headers: { ...json, origin: 'http://evil.example' }, body })).status).toBe(403);
+			expect((await fetch(base + '/api/posnet/settings', { method: 'POST', headers: { origin: base, 'content-type': 'text/plain' }, body })).status).toBe(415);
 			expect(emu.printer.faults.mechanism).toBe(0);
-			expect((await fetch(base + '/api/faults', { method: 'POST', headers: { ...json, origin: base }, body })).status).toBe(200);
+			expect((await fetch(base + '/api/posnet/settings', { method: 'POST', headers: { ...json, origin: base }, body })).status).toBe(200);
 			expect(emu.printer.faults.mechanism).toBe(5);
-			expect((await fetch(base + '/api/faults', { method: 'GET' })).status).toBe(405);
-			const bad = await fetch(base + '/api/vat', { method: 'POST', headers: { ...json, origin: base }, body: JSON.stringify({ values: ['x', '', '', '', '', '', ''] }) });
+			expect((await fetch(base + '/api/posnet/settings', { method: 'GET' })).status).toBe(405);
+			const bad = await fetch(base + '/api/posnet/vat', { method: 'POST', headers: { ...json, origin: base }, body: JSON.stringify({ values: ['x', '', '', '', '', '', ''] }) });
 			expect(bad.status).toBe(400);
 			expect((await bad.json()).error).toContain('Stawka A');
-			expect((await fetch(base + '/api/reset', { method: 'POST', headers: { ...json, origin: base }, body: '{}' })).status).toBe(200);
+			expect((await fetch(base + '/api/posnet/reset', { method: 'POST', headers: { ...json, origin: base }, body: '{}' })).status).toBe(200);
 		} finally {
 			emu.stop();
 		}
 	});
 
 	test('without --lan the page rejects a foreign Host header (DNS rebinding)', async () => {
-		const emu = startEmulator({ port: 0, web: 0, lan: false });
+		const emu = startEmulator();
 		try {
-			const res = await fetch(`http://127.0.0.1:${emu.webPort}/api/state`, { headers: { host: 'evil.example' } });
+			const res = await fetch(`http://127.0.0.1:${emu.webPort}/api/state?device=posnet`, { headers: { host: 'evil.example' } });
 			expect(res.status).toBe(421);
 		} finally {
 			emu.stop();
