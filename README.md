@@ -19,6 +19,7 @@ bun test
 | `--only posnet,thermal` | wszystkie | które drukarki uruchomić |
 | `--posnet-port N` | 9100 | gniazdo POSNET Online |
 | `--thermal-port N` | 6001 | gniazdo Novitus Thermal |
+| `--noviapi-port N` | 8888 | serwer HTTP Novitus NoviAPI |
 | `--web N` | 9180 | strona z taśmą, dziennikiem i awariami |
 | `--lan` | wyłączone | nasłuch na 0.0.0.0 zamiast 127.0.0.1 — **bez żadnego hasła**; każdy w sieci może drukować i zmieniać stan |
 
@@ -35,6 +36,7 @@ THERMAL_EMULATOR_READY printer=127.0.0.1:53202 web=http://127.0.0.1:53186/?devic
 |---|---|---|---|
 | `src/posnet` | POSNET Online (ramka `STX … #CRC ETX`) | `posnet-pot-i-dev-37.pdf` | komentarze w `src/posnet/printer.ts` |
 | `src/thermal` | Novitus Thermal, „protokół klasyczny” (`ESC P … ESC \`, suma XOR) | `novitus-113-online.pdf` | [docs/thermal.md](docs/thermal.md) |
+| `src/noviapi` | Novitus NoviAPI 1.0.4 (REST/JSON po HTTP, token JWT, kolejka rozkazów) | `noviapi.json` | [docs/noviapi.md](docs/noviapi.md) — także awarie |
 
 Każda drukarka ma osobny stan (stawki, liczniki, taśma, awarie). Wspólne części — taśma, dziennik, stawki PTU, strona — leżą w `src/core`. Kolejna drukarka to nowy katalog `src/<id>` z serwerem i klientem scenariuszy plus jeden wpis w rejestrze `src/main.ts`; `src/core` się nie zmienia.
 
@@ -63,5 +65,5 @@ Każda drukarka ma osobny stan (stawki, liczniki, taśma, awarie). Wspólne czę
 - Że prawdziwa drukarka zachowuje się tak samo. Tam, gdzie dokument milczy, emulator wybiera (komentarze „wybór” w kodzie) — sterownik nie może na tym polegać.
 - Niczego o fiskalizacji, pamięci fiskalnej, JPK ani e-paragonach — tych rozkazów nie ma.
 - Zgodności z innymi modelami i wersjami oprogramowania (np. długość nazwy towaru 40 albo 60 znaków).
-- Obsługi kaucji, faktur, kasjerów, NoviAPI i protokołu XML — poza zakresem.
+- Obsługi kaucji, faktur, kasjerów i protokołu XML — poza zakresem (w NoviAPI emulowane są paragon, raporty, odczyt stanu, kolejka i token).
 - Działania przez RS-232/USB — tylko TCP.

@@ -4,7 +4,7 @@
 // z numerem strony PDF — cisza jest błędem.
 import { describe, expect, test } from 'bun:test';
 import { PROTOCOLS } from '../main.ts';
-import type { CreateRig, Item, Rig } from './scenario.ts';
+import type { CreateRig, Item, Rig, Unsupported } from './scenario.ts';
 import { lr, money } from './tape.ts';
 import { EXEMPT, LETTERS, defaultVat, rateText, taxOf } from './vat.ts';
 
@@ -77,14 +77,14 @@ for (const { id, createRig } of loaded) {
 				rig.stop();
 			}
 		});
-	/** Scenariusz, którego protokół nie ma: deklaracja musi podać stronę PDF. */
-	const optional = (key: 'discount' | 'card', name: string, fn: (rig: Rig) => Promise<void>) =>
+	/** Scenariusz, którego protokół nie ma: deklaracja musi podać stronę PDF albo miejsce w pliku `.json`. */
+	const optional = (key: keyof Unsupported, name: string, fn: (rig: Rig) => Promise<void>) =>
 		test(`${id}: ${name}`, async () => {
 			const rig = await createRig(DEC);
 			try {
 				const reason = rig.unsupported[key];
 				if (reason) {
-					expect(reason).toMatch(/s\. \d+/);
+					expect(reason).toMatch(/s\. \d+|\.json/);
 					return;
 				}
 				await rig.client.connect();
@@ -118,7 +118,7 @@ for (const { id, createRig } of loaded) {
 	});
 
 	describe(`${id} — S2 anulowanie`, () => {
-		run('po otwarciu, po pozycji i przed zatwierdzeniem; licznik anulowanych; następny paragon przechodzi', async (rig) => {
+		optional('openTransaction', 'po otwarciu, po pozycji i przed zatwierdzeniem; licznik anulowanych; następny paragon przechodzi', async (rig) => {
 			const c = rig.client;
 			expect(await c.open()).toEqual({ ok: true });
 			expect(await c.cancel()).toEqual({ ok: true });
@@ -171,7 +171,7 @@ for (const { id, createRig } of loaded) {
 			await sell(rig);
 			expect(receipts(rig)).toHaveLength(1);
 		});
-		run('w trakcie pozycji: drukarka mówi „w transakcji”, klient anuluje i powtarza — jeden paragon', async (rig) => {
+		optional('openTransaction', 'w trakcie pozycji: drukarka mówi „w transakcji”, klient anuluje i powtarza — jeden paragon', async (rig) => {
 			const c = rig.client;
 			await c.open();
 			await c.line(MILK);
@@ -227,7 +227,7 @@ for (const { id, createRig } of loaded) {
 			await recover(rig);
 			expect(receipts(rig)).toHaveLength(1);
 		});
-		run('przy zatwierdzeniu: odmowa kodem brak papieru, transakcja zostaje, po papierze zatwierdza się', async (rig) => {
+		optional('openTransaction', 'przy zatwierdzeniu: odmowa kodem brak papieru, transakcja zostaje, po papierze zatwierdza się', async (rig) => {
 			const c = rig.client;
 			await c.open();
 			await c.line(MILK);
@@ -241,7 +241,7 @@ for (const { id, createRig } of loaded) {
 	});
 
 	describe(`${id} — S6 odmowy`, () => {
-		run('nieaktywna stawka, zła suma, cena 0, rozkaz w złym stanie', async (rig) => {
+		optional('openTransaction', 'nieaktywna stawka, zła suma, cena 0, rozkaz w złym stanie', async (rig) => {
 			const c = rig.client;
 			expect(await c.line(MILK)).toEqual({ ok: false, code: rig.codes.wrongState });
 			await c.open();
