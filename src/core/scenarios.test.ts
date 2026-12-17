@@ -148,7 +148,12 @@ for (const { id, createRig } of loaded) {
 		run('zerowy przechodzi, powtórzony zerowy jest odrzucany kodem protokołu', async (rig) => {
 			expect(await rig.client.daily()).toEqual({ ok: true });
 			const results = [await rig.client.daily(), await rig.client.daily()];
-			expect(results).toContainEqual({ ok: false, code: rig.codes.zeroDailyRepeat });
+			const reason = rig.unsupported.zeroDailyRepeat;
+			if (reason) {
+				// Dokument nie opisuje odmowy: emulator drukuje kolejne raporty zerowe.
+				expect(reason).toMatch(/s\. \d+/);
+				expect(results).toEqual([{ ok: true }, { ok: true }]);
+			} else expect(results).toContainEqual({ ok: false, code: rig.codes.zeroDailyRepeat });
 		});
 		run(
 			'raport miesięczny za zamknięty miesiąc',
@@ -227,15 +232,23 @@ for (const { id, createRig } of loaded) {
 			await recover(rig);
 			expect(receipts(rig)).toHaveLength(1);
 		});
-		run('przy zatwierdzeniu: odmowa kodem brak papieru, transakcja zostaje, po papierze zatwierdza się', async (rig) => {
+		run('przy zatwierdzeniu: odmowa kodem brak papieru; transakcja zostaje albo drukarka ją anuluje', async (rig) => {
 			const c = rig.client;
 			await c.open();
 			await c.line(MILK);
 			rig.setFault('noPaper', true);
 			expect(await c.commit(value(MILK))).toEqual({ ok: false, code: rig.codes.noPaper });
-			expect(await c.inTransaction()).toBe(true);
-			rig.setFault('noPaper', false);
-			expect(await c.commit(value(MILK))).toEqual({ ok: true });
+			if (rig.noPaperCancels) {
+				expect(rig.noPaperCancels).toMatch(/s\. \d+/);
+				expect(await c.inTransaction()).toBe(false);
+				expect(rig.totals().cancelledCount).toBe(1);
+				rig.setFault('noPaper', false);
+				await sell(rig); // paragon od nowa
+			} else {
+				expect(await c.inTransaction()).toBe(true);
+				rig.setFault('noPaper', false);
+				expect(await c.commit(value(MILK))).toEqual({ ok: true });
+			}
 			expect(receipts(rig)).toHaveLength(1);
 		});
 	});

@@ -513,7 +513,7 @@ describe('socket and page', () => {
 			c.socket.write(new Uint8Array([...fr('trline|naX|vt0|pr100|'), ...fr('trend|to100|@0001|')]));
 			await c.closed;
 			expect(emu.printer.tape[0].kind).toBe('receipt');
-			expect((await (await fetch(base + '/api/state?device=posnet')).json()).tape).toHaveLength(1);
+			expect(((await (await fetch(base + '/api/state?device=posnet')).json()) as { tape: unknown[] }).tape).toHaveLength(1);
 		} finally {
 			emu.stop();
 		}
@@ -576,7 +576,7 @@ describe('socket and page', () => {
 			expect((await fetch(base + '/api/posnet/settings', { method: 'GET' })).status).toBe(405);
 			const bad = await fetch(base + '/api/posnet/vat', { method: 'POST', headers: { ...json, origin: base }, body: JSON.stringify({ values: ['x', '', '', '', '', '', ''] }) });
 			expect(bad.status).toBe(400);
-			expect((await bad.json()).error).toContain('Stawka A');
+			expect(((await bad.json()) as { error: string }).error).toContain('Stawka A');
 			expect((await fetch(base + '/api/posnet/reset', { method: 'POST', headers: { ...json, origin: base }, body: '{}' })).status).toBe(200);
 		} finally {
 			emu.stop();

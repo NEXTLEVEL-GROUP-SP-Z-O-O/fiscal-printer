@@ -10,15 +10,16 @@ Wymaga [Bun](https://bun.sh). Zależności zewnętrznych nie ma.
 
 ```sh
 bun start                                   # wszystkie drukarki i strona
-bun run src/main.ts --only posnet --posnet-port 0 --web 0
+bun run src/main.ts --only elzab --elzab-port 0 --web 0
 bun test
 ```
 
 | Opcja | Domyślnie | Znaczenie |
 |---|---|---|
-| `--only posnet,thermal` | wszystkie | które drukarki uruchomić |
+| `--only posnet,thermal,elzab` | wszystkie | które drukarki uruchomić |
 | `--posnet-port N` | 9100 | gniazdo POSNET Online |
 | `--thermal-port N` | 6001 | gniazdo Novitus Thermal |
+| `--elzab-port N` | 9200 | gniazdo ELZAB (ElzabSTX); dokument nie podaje portu domyślnego |
 | `--web N` | 9180 | strona z taśmą, dziennikiem i awariami |
 | `--lan` | wyłączone | nasłuch na 0.0.0.0 zamiast 127.0.0.1 — **bez żadnego hasła**; każdy w sieci może drukować i zmieniać stan |
 
@@ -27,6 +28,7 @@ Port 0 = losowy wolny. Po starcie każda drukarka wypisuje jeden wiersz, który 
 ```
 POSNET_EMULATOR_READY printer=127.0.0.1:53185 web=http://127.0.0.1:53186/?device=posnet
 THERMAL_EMULATOR_READY printer=127.0.0.1:53202 web=http://127.0.0.1:53186/?device=thermal
+ELZAB_EMULATOR_READY printer=127.0.0.1:53203 web=http://127.0.0.1:53186/?device=elzab
 ```
 
 ## Drukarki
@@ -35,8 +37,9 @@ THERMAL_EMULATOR_READY printer=127.0.0.1:53202 web=http://127.0.0.1:53186/?devic
 |---|---|---|---|
 | `src/posnet` | POSNET Online (ramka `STX … #CRC ETX`) | `posnet-pot-i-dev-37.pdf` | komentarze w `src/posnet/printer.ts` |
 | `src/thermal` | Novitus Thermal, „protokół klasyczny” (`ESC P … ESC \`, suma XOR) | `novitus-113-online.pdf` | [docs/thermal.md](docs/thermal.md) |
+| `src/elzab` | ELZAB ElzabSTX, drukarki online (`STX … FS … CRC16 ETX`, CRC-16/ARC) | `elzab-stx-drukarki.pdf`, `elzab-stx-podstawy.pdf`, `elzab-drukarki-online.pdf` | [docs/elzab.md](docs/elzab.md) |
 
-Każda drukarka ma osobny stan (stawki, liczniki, taśma, awarie). Wspólne części — taśma, dziennik, stawki PTU, strona — leżą w `src/core`. Kolejna drukarka to nowy katalog `src/<id>` z serwerem i klientem scenariuszy plus jeden wpis w rejestrze `src/main.ts`; `src/core` się nie zmienia.
+Każda drukarka ma osobny stan (stawki, liczniki, taśma, awarie). Wspólne części — taśma, dziennik, stawki PTU, strona — leżą w `src/core`. Kolejna drukarka to nowy katalog `src/<id>` z serwerem i klientem scenariuszy plus jeden wpis w rejestrze `src/main.ts`. Zachowanie, którego wspólny scenariusz nie zna, drukarka deklaruje w swoim kliencie z numerem strony (`unsupported`, `noPaperCancels`) — tak ELZAB zgłasza samoczynne anulowanie paragonu bez papieru.
 
 ## Strona
 
@@ -44,15 +47,15 @@ Każda drukarka ma osobny stan (stawki, liczniki, taśma, awarie). Wspólne czę
 
 ## Awarie
 
-| Awaria | POSNET | Novitus Thermal |
-|---|---|---|
-| brak papieru / błąd mechanizmu | kod `sprn`, druk odmawia `?0050` | bity PE/ERR w `DLE`, druk odmawia 1037 / 1086 |
-| odmowa wybranego rozkazu kodem | tak | tak (np. `$e` kodem 2 = „zła suma kontrolna”) |
-| opóźnienie odpowiedzi | tak | tak (DLE odpowiada od razu) |
-| wydrukowano bez odpowiedzi | cisza po `trend` | brak `#Z` po zatwierdzeniu |
-| zerwanie po zatwierdzeniu | po `trend` | po `$e` / `$x` / `$y` |
-| zła suma kontrolna w odpowiedzi | CRC (wszystkie albo `trend`) | odpowiedzi z sumą (`@s`, `2#X`, `50#X`, `?l`) |
-| cisza | „nie mówi Online” | „nie odpowiada” (także ENQ i DLE) |
+| Awaria | POSNET | Novitus Thermal | ELZAB |
+|---|---|---|---|
+| brak papieru / błąd mechanizmu | kod `sprn`, druk odmawia `?0050` | bity PE/ERR w `DLE`, druk odmawia 1037 / 1086 | bity `ySR`; pozycja i zamknięcie bez papieru **anulują paragon** (710), awaria 712 |
+| odmowa wybranego rozkazu kodem | tak | tak (np. `$e` kodem 2 = „zła suma kontrolna”) | tak (np. `LCL`) |
+| opóźnienie odpowiedzi | tak | tak (DLE odpowiada od razu) | tak; drugie połączenie dostaje `SL` |
+| wydrukowano bez odpowiedzi | cisza po `trend` | brak `#Z` po zatwierdzeniu | cisza po `LCL` |
+| zerwanie po zatwierdzeniu | po `trend` | po `$e` / `$x` / `$y` | po `LCL` |
+| zła suma kontrolna w odpowiedzi | CRC (wszystkie albo `trend`) | odpowiedzi z sumą (`@s`, `2#X`, `50#X`, `?l`) | CRC16 każdej odpowiedzi |
+| cisza | „nie mówi Online” | „nie odpowiada” (także ENQ i DLE) | „nie odpowiada”; status `SL` na wszystko — „zajęta” |
 
 ## Testy
 
@@ -63,5 +66,5 @@ Każda drukarka ma osobny stan (stawki, liczniki, taśma, awarie). Wspólne czę
 - Że prawdziwa drukarka zachowuje się tak samo. Tam, gdzie dokument milczy, emulator wybiera (komentarze „wybór” w kodzie) — sterownik nie może na tym polegać.
 - Niczego o fiskalizacji, pamięci fiskalnej, JPK ani e-paragonach — tych rozkazów nie ma.
 - Zgodności z innymi modelami i wersjami oprogramowania (np. długość nazwy towaru 40 albo 60 znaków).
-- Obsługi kaucji, faktur, kasjerów, NoviAPI i protokołu XML — poza zakresem.
+- Obsługi kaucji, faktur, kasjerów, NoviAPI i protokołu XML — poza zakresem; dla ELZAB także ElzabESC, kas wirtualnych, pozycji korekcyjnych i rabatów `LDS`/`LIS`.
 - Działania przez RS-232/USB — tylko TCP.

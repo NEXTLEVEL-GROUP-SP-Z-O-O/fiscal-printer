@@ -24,7 +24,7 @@ export type Payment = { cash?: number; card?: number };
 export type Fault = 'noPaper' | 'dropAfterCommit' | 'delay';
 
 /** Nazwy scenariuszy, których protokół (albo emulator) nie ma — z numerem strony PDF. */
-export type Unsupported = Partial<Record<'discount' | 'card', string>>;
+export type Unsupported = Partial<Record<'discount' | 'card' | 'zeroDailyRepeat', string>>;
 
 /** Kody odmów protokołu dla scenariusza S6 i powtórzonego raportu zerowego (S3). */
 export type Codes = {
@@ -76,6 +76,11 @@ export type Rig = {
 	advance(ms: number): void;
 	codes: Codes;
 	unsupported: Unsupported;
+	/**
+	 * Drukarka sama anuluje paragon, gdy brakuje papieru przy pozycji albo zamknięciu (drukarki
+	 * online ELZAB) — z numerem strony PDF. Brak pola = paragon zostaje otwarty.
+	 */
+	noPaperCancels?: string;
 	stop(): void;
 };
 

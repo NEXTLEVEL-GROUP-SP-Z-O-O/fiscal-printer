@@ -1,0 +1,866 @@
+// Stan i rozkazy emulowanej drukarki ELZAB online w protokole ElzabSTX. Rozkazy i pola wg
+// specs/elzab-stx-drukarki.pdf (ed. 0.37, „s.” bez przedrostka), różnice drukarek online wg
+// specs/elzab-drukarki-online.pdf („online s.”), numery błędów wg specs/elzab-stx-bledy-drukarki.pdf
+// („błędy s.”). Gdzie dokumenty milczą, decyzja emulatora stoi w komentarzu „wybór”.
+import { CODE_PAGE_LABELS, decodeText, encodeText, type CodePage } from '../core/codepage.ts';
+import { Journal, type JournalEntry } from '../core/journal.ts';
+import { BANNER, DIVIDER, Tape, center, fmtDate, fmtDateTime, lr, money, type TapeDoc } from '../core/tape.ts';
+import {
+	EXEMPT,
+	INACTIVE,
+	LETTERS,
+	SLOTS,
+	addTotals,
+	defaultVat,
+	emptyTotals,
+	parseVatInputs,
+	rateText,
+	receiptCounters,
+	saleLabel,
+	salesBlock,
+	taxOf,
+	vatLabel,
+	type Totals
+} from '../core/vat.ts';
+import { pickTyped, type Control, type Device, type DeviceView } from '../core/web.ts';
+import {
+	Assembler,
+	Fail,
+	Group,
+	bit,
+	buildFrame,
+	corruptCrc,
+	decimal,
+	formatPrice,
+	integer,
+	lineValue,
+	parseHeader,
+	parts,
+	price,
+	quantity,
+	replyHeader,
+	showBytes,
+	text,
+	type Header,
+	type Inbound
+} from './protocol.ts';
+
+/** Numery błędów używane przez emulator (błędy s. 1–5, d. s. 54–55). Opisy własne. */
+export const ERROR_TEXT: Record<number, string> = {
+	1: 'NIEZNANY ROZKAZ',
+	2: 'BRAK POLA',
+	3: 'NIEZNANE POLE',
+	4: 'POLE POWTÓRZONE',
+	5: 'POLE ZA KRÓTKIE',
+	6: 'POLE ZA DŁUGIE',
+	7: 'ZNAKI NIEDRUKOWALNE',
+	8: 'ZŁY FORMAT LICZBY',
+	9: 'ZŁA WARTOŚĆ BITOWA',
+	12: 'WARTOŚĆ POZA ZAKRESEM',
+	14: 'POLA SIĘ WYKLUCZAJĄ',
+	18: 'PUSTE POLE',
+	412: 'BRAK STAWEK',
+	413: 'STAWKI BEZ ZMIAN',
+	414: 'DOBA NIEZAMKNIĘTA',
+	421: 'NAZWA PUSTA',
+	423: 'STAWKA NIEAKTYWNA',
+	435: 'RABAT ZA DUŻY',
+	437: 'RABAT ZEROWY',
+	443: 'CENA BŁĘDNA',
+	445: 'ILOŚĆ BŁĘDNA',
+	448: 'PARAGON JUŻ OTWARTY',
+	449: 'PARAGON NIEOTWARTY',
+	464: 'WARTOŚĆ ≠ ILOŚĆ × CENA',
+	465: 'SUMA SIĘ NIE ZGADZA',
+	475: 'PŁATNOŚCI SIĘ NIE BILANSUJĄ',
+	477: 'WARTOŚĆ POZYCJI ZERO',
+	479: 'UJEMNA PŁATNOŚĆ',
+	480: 'NAZWA BEZ ZNAKÓW',
+	482: 'PARAGON BEZ POZYCJI',
+	500: 'DATY ODWROTNIE',
+	501: 'NUMERY ODWROTNIE',
+	502: 'RAPORT NIEDOSTĘPNY',
+	503: 'BRAK RAPORTÓW',
+	507: 'MIESIĄC TRWA',
+	710: 'BRAK PAPIERU',
+	712: 'AWARIA DRUKARKI'
+};
+
+export type Faults = {
+	noPaper: boolean;
+	mechanism: boolean;
+	refuseCommand: string;
+	refuseCode: number;
+	delaySeconds: number;
+	busy: boolean;
+	silentAfterCommit: boolean;
+	dropAfterCommit: boolean;
+	badCrc: 'off' | 'replies';
+	offline: boolean;
+};
+
+export const NO_FAULTS: Faults = {
+	noPaper: false,
+	mechanism: false,
+	refuseCommand: '',
+	refuseCode: 12,
+	delaySeconds: 0,
+	busy: false,
+	silentAfterCommit: false,
+	dropAfterCommit: false,
+	badCrc: 'off',
+	offline: false
+};
+
+export type Out = { replies: Uint8Array[]; close: boolean };
+
+/** Połączenie: własny stan kompletowania ramek (p. s. 7 mówi o ramkach jednego nadawcy). */
+export class Session {
+	readonly assembler = new Assembler();
+	constructor(readonly id: number) {}
+}
+
+type Discount = { surcharge: boolean; percent: number | null; amount: number; desc: string };
+type Item = { name: string; slot: number; qty: string; unit: string; price: number; gross: number; discount: Discount | null; value: number; lines: string[] };
+type Pay = { kind: number; name: string; value: number };
+type Tx = { items: Item[]; payments: Map<number, Pay>; changes: Map<number, Pay> };
+type Daily = { no: number; date: string; totals: Totals };
+type Ctx = { fields: string[]; out: string[]; printed: boolean; conn: number };
+
+/**
+ * receiver_status, na które drukarka odpowiada (s. 7): model, podgrupa, grupa, „ALL”, pusty.
+ * wybór: emulator nie udaje konkretnego modelu — zna tylko grupę drukarek „FP” (s. 7).
+ */
+const RECEIVERS = ['', 'ALL', 'FP'];
+const UNIQUE = 'EMU0000000001'; // <unique_no> do 14 znaków (s. 10)
+/** <line_max_len> = <generator_main_line_max_len> = 64 dla drukarek ONLINE (s. 8, 30). */
+const LINE_MAX = 64;
+/** <payment_kind_ONLINE> (s. 32–33): 3 (waluta obca) wyłączone z LBP. */
+const PAYMENT_KINDS: Record<number, string> = { 1: 'GOTÓWKA', 2: 'KARTA', 4: 'BON', 5: 'CZEK', 6: 'KREDYT', 7: 'PRZELEW', 8: 'VOUCHER', 9: 'MOBILNA', 10: 'INNA' };
+const G = '\x1d';
+const R = '\x1e';
+const U = '\x1f';
+
+const fieldParts = (ctx: Ctx) => ctx.fields.map((f) => ({ desc: f.slice(0, 1), content: f.slice(1) }));
+const sumOf = (xs: number[]) => xs.reduce((s, x) => s + x, 0);
+const rateField = (v: number) => (v === EXEMPT ? '=' : v === INACTIVE ? '?' : formatPrice(v)); // s. 11–12
+/** Nazwa towaru po przekształceniu z s. 14 (<art_name>): wielkie litery, obce znaki → spacja, spacje pojedyncze. */
+export const artKey = (name: string) => name.toLocaleUpperCase('pl').replace(/[^0-9A-ZĄĆĘŁŃÓŚŹŻ,./\\]/g, ' ').replace(/ +/g, ' ').trim();
+const hexBits = (bits: number[], width: number) => {
+	let n = 0n;
+	for (const b of bits) n |= 1n << BigInt(b);
+	return n.toString(16).toUpperCase().padStart(width / 4, '0');
+};
+
+export class Printer implements Device {
+	readonly id = 'elzab';
+	readonly title = 'ELZAB (ElzabSTX)';
+	faults: Faults = { ...NO_FAULTS };
+	codePage: CodePage = 'cp1250';
+	vat: number[] = [];
+	totals: Totals = emptyTotals();
+	dailyReports: Daily[] = [];
+	/** Numer ostatnio wystawionego paragonu (SER, s. 84). */
+	receiptNo = 0;
+	printNo = 0;
+	tx: Tx | null = null;
+	lastError: { code: number; info: string | null } = { code: 0, info: null };
+	/** Bity 71 i 74 zestawu 2 ySR (s. 161). */
+	lastCancelled = false;
+	lastOk = false;
+	startedAt = '';
+	sleep: (ms: number) => Promise<void> = (ms) => Bun.sleep(ms);
+	private journal_: Journal;
+	private tape_ = new Tape();
+	private queue: Promise<unknown> = Promise.resolve();
+	private active: { conn: number; count: number } | null = null;
+
+	constructor(
+		readonly now: () => Date = () => new Date(),
+		public info: { host: string; port: number } = { host: '127.0.0.1', port: 0 }
+	) {
+		this.journal_ = new Journal(now);
+		this.reset();
+	}
+
+	get journal(): JournalEntry[] {
+		return this.journal_.entries;
+	}
+
+	get tape(): TapeDoc[] {
+		return this.tape_.docs;
+	}
+
+	log(conn: number, kind: JournalEntry['kind'], msg: string) {
+		this.journal_.log(conn, kind, msg);
+	}
+
+	/** Nowa drukarka: stawki domyślne, liczniki i taśma od zera. Awarie, strona kodowa i dziennik zostają. */
+	reset() {
+		this.vat = defaultVat();
+		this.totals = emptyTotals();
+		this.dailyReports = [];
+		this.receiptNo = 0;
+		this.printNo = 0;
+		this.tx = null;
+		this.lastError = { code: 0, info: null };
+		this.lastCancelled = false;
+		this.lastOk = false;
+		this.tape_.clear();
+		this.startedAt = fmtDateTime(this.now());
+		this.log(0, 'info', 'Stan drukarki zresetowany.');
+	}
+
+	setVat(inputs: string[]) {
+		this.vat = parseVatInputs(inputs);
+		this.log(0, 'info', `Stawki zmienione: ${this.vat.map((v, i) => `${LETTERS[i]}=${vatLabel(v)}`).join(' ')}`);
+	}
+
+	setFaults(input: Partial<Faults & { codePage: string }>) {
+		const next = { ...this.faults, ...input };
+		if (!/^[A-Za-z]{0,3}$/.test(next.refuseCommand)) throw new Error('Rozkaz: deskryptor do trzech liter, np. LCL.');
+		if (!Number.isInteger(next.refuseCode) || next.refuseCode < 1 || next.refuseCode > 65535) throw new Error('Kod odmowy: liczba całkowita 1–65535.');
+		if (!(next.delaySeconds >= 0 && next.delaySeconds <= 120)) throw new Error('Opóźnienie: 0–120 s.');
+		if (!['off', 'replies'].includes(next.badCrc)) throw new Error('Zła suma: off albo replies.');
+		if (input.codePage !== undefined) {
+			if (!CODE_PAGES_ELZAB.includes(input.codePage as CodePage)) throw new Error('Nieznana strona kodowa.');
+			this.codePage = input.codePage as CodePage;
+		}
+		this.faults = {
+			noPaper: !!next.noPaper,
+			mechanism: !!next.mechanism,
+			refuseCommand: next.refuseCommand,
+			refuseCode: next.refuseCode,
+			delaySeconds: next.delaySeconds,
+			busy: !!next.busy,
+			silentAfterCommit: !!next.silentAfterCommit,
+			dropAfterCommit: !!next.dropAfterCommit,
+			badCrc: next.badCrc,
+			offline: !!next.offline
+		};
+		this.log(0, 'info', `Awarie: ${JSON.stringify(this.faults)} · strona kodowa ${CODE_PAGE_LABELS[this.codePage]}`);
+	}
+
+	applySettings(body: Record<string, unknown>) {
+		this.setFaults(
+			pickTyped<Faults & { codePage: string }>(body, {
+				noPaper: 'boolean',
+				mechanism: 'boolean',
+				refuseCommand: 'string',
+				refuseCode: 'number',
+				delaySeconds: 'number',
+				busy: 'boolean',
+				silentAfterCommit: 'boolean',
+				dropAfterCommit: 'boolean',
+				badCrc: 'string',
+				offline: 'boolean',
+				codePage: 'string'
+			})
+		);
+	}
+
+	press(key: string): void {
+		throw new Error(`Drukarka ELZAB nie ma klawiatury w emulacji (${key}).`);
+	}
+
+	view(): DeviceView {
+		const tx = this.tx;
+		return {
+			id: this.id,
+			title: this.title,
+			endpoint: `${this.info.host}:${this.info.port}`,
+			startedAt: this.startedAt,
+			counters:
+				`Ostatni paragon (SER): ${this.receiptNo} · wydruki: ${this.printNo} · raporty dobowe: ${this.dailyReports.length}` +
+				` · ostatni błąd (YLE): ${this.lastError.code}` +
+				(tx ? ` · OTWARTY PARAGON (${tx.items.length} poz., ${money(sumOf(tx.items.map((i) => i.value)))})` : ''),
+			vat: this.vat.map(vatLabel),
+			controls: ELZAB_CONTROLS,
+			values: { ...this.faults, codePage: this.codePage },
+			faultDefaults: { ...NO_FAULTS },
+			resetHint:
+				'Reset = nowa drukarka: czyści taśmę, liczniki, raporty i otwarty paragon, stawki A 23 / B 8 / C 5 / D 0 / G zw. Awarie, strona kodowa i dziennik zostają.',
+			keys: [],
+			prompt: null,
+			tape: [...this.tape].reverse(),
+			journal: [...this.journal].reverse()
+		};
+	}
+
+	// ─── Wejście z gniazda ──────────────────────────────────────────────────
+
+	private decode = (b: Uint8Array) => decodeText(b, this.codePage);
+
+	/**
+	 * Jedna ramka ze strumienia połączenia. Ramki z niezgodnym CRC, nie do tej drukarki i puste
+	 * zostają bez odpowiedzi (p. s. 5, 6, 8); błędy ramki i nagłówka dostają status transmisji.
+	 * Kompletny rozkaz idzie do jednej kolejki drukarki. Rozkaz z innego połączenia, gdy kolejka
+	 * pracuje, dostaje „SL” (p. s. 9: „rozkaz chwilowo nie może zostać przyjęty”) — wybór: dokument
+	 * nie mówi, kiedy drukarka jest zajęta; rozkazy tego samego połączenia czekają w kolejce.
+	 */
+	submit(item: Inbound, s: Session): Promise<Out> {
+		const none: Out = { replies: [], close: false };
+		if (this.faults.offline) {
+			this.log(s.id, 'info', 'Awaria „nie odpowiada”: cisza.');
+			return Promise.resolve(none);
+		}
+		if (item.kind === 'garbage') {
+			this.log(s.id, 'info', `Bajty poza ramką: ${showBytes(item.raw, this.decode)}`);
+			return Promise.resolve(none);
+		}
+		this.log(s.id, 'rx', `<STX>${showBytes(item.raw, this.decode)}<ETX>`);
+		if (item.kind === 'bad') {
+			const h = item.header ? String.fromCharCode(...item.header).split(G)[0] : '';
+			return Promise.resolve(this.status(/^\d{1,9}$/.test(h) ? String(Number(h)) : '', item.status, s.id));
+		}
+		if (!item.crcOk) {
+			this.log(s.id, 'info', 'Niezgodna suma CRC16 — drukarka nie odpowiada (p. s. 8).');
+			return Promise.resolve(none);
+		}
+		const parsed = parseHeader(item.header, RECEIVERS);
+		if (!parsed.ok) {
+			if ('ignore' in parsed) {
+				this.log(s.id, 'info', `Ramka pominięta: ${parsed.ignore}.`);
+				return Promise.resolve(none);
+			}
+			return Promise.resolve(this.status(parsed.id, parsed.status, s.id));
+		}
+		const h = parsed.header;
+		if (item.data.length === 0) {
+			this.log(s.id, 'info', 'Ramka pusta — bez odpowiedzi (p. s. 5).');
+			return Promise.resolve(none);
+		}
+		const done = s.assembler.add(h, item.data);
+		if (!done) {
+			this.log(s.id, 'info', `Ramka ${h.frameNo}/${h.maxFrameNo || '?'} rozkazu ${h.id} — czekam na resztę (p. s. 6–7).`);
+			return Promise.resolve(none);
+		}
+		if ('status' in done) return Promise.resolve(this.status(String(h.id), done.status, s.id, h));
+		if (this.faults.busy || (this.active && this.active.conn !== s.id)) return Promise.resolve(this.status(String(h.id), 'SL', s.id, h));
+
+		this.active = { conn: s.id, count: (this.active?.count ?? 0) + 1 };
+		const run = this.queue.then(async () => {
+			const out = this.execute(done.done, h, s.id);
+			if (this.faults.delaySeconds) await this.sleep(this.faults.delaySeconds * 1000);
+			return out;
+		});
+		this.queue = run
+			.catch(() => undefined)
+			.finally(() => {
+				if (this.active && --this.active.count === 0) this.active = null;
+			});
+		return run;
+	}
+
+	/** Odpowiedź ze statusem transmisji i pustym blokiem danych. wybór: dokument nie pokazuje jej budowy. */
+	private status(id: string, status: string, conn: number, h?: Header): Out {
+		this.log(conn, 'info', `Status transmisji ${status}.`);
+		return { replies: [this.frame(id, status, '', conn, h)], close: false };
+	}
+
+	private frame(id: string, status: string, data: string, conn: number, h?: Header): Uint8Array {
+		let out = buildFrame(replyHeader(id, status, h), encodeText(data, this.codePage));
+		const bad = this.faults.badCrc === 'replies';
+		if (bad) out = corruptCrc(out);
+		this.log(conn, 'tx', `${showBytes(out, this.decode)}${bad ? '   (zła suma — awaria)' : ''}`);
+		return out;
+	}
+
+	/**
+	 * Wykonuje kompletny rozkaz `<command_desc> {GS <field>}` (s. 53–54) i buduje odpowiedź
+	 * `{GS <field>}` albo `<error_desc> [GS <error_info>]` (s. 54). Powtórzony rozkaz z tym samym
+	 * command_id jest wykonywany jeszcze raz — wybór: p. s. 5 mówi tylko, że protokół „umożliwia
+	 * retransmisje”, nie że drukarka rozpoznaje powtórkę; emulator przyjmuje wariant gorszy dla
+	 * sterownika.
+	 */
+	private execute(data: Uint8Array, h: Header, conn: number): Out {
+		const [desc, ...fields] = this.decode(data).split(G);
+		const ctx: Ctx = { fields, out: [], printed: false, conn };
+		let reply: string;
+		try {
+			if (this.faults.refuseCommand && this.faults.refuseCommand === desc) {
+				this.log(conn, 'info', `Awaria: odmowa ${desc} kodem ${this.faults.refuseCode}.`);
+				throw new Fail(this.faults.refuseCode);
+			}
+			const run = COMMANDS[desc];
+			if (!run) throw new Fail(1, desc);
+			run.call(this, ctx);
+			reply = ctx.out.map((f) => G + f).join('');
+			if (desc !== 'YLE' && desc !== 'YER') this.lastError = { code: 0, info: null };
+		} catch (e) {
+			if (!(e instanceof Fail)) throw e;
+			this.lastError = { code: e.code, info: e.info };
+			this.log(conn, 'info', `Błąd ${e.code}${e.info !== null ? ` (${e.info})` : ''} rozkazu ${desc} — ${ERROR_TEXT[e.code] ?? 'kod z awarii'}.`);
+			reply = `${e.code}${e.info !== null ? G + e.info : ''}`;
+		}
+		const frame = this.frame(String(h.id), 'SA', reply, conn, h);
+		if (ctx.printed && this.faults.dropAfterCommit) {
+			this.log(conn, 'info', 'Awaria: zerwanie połączenia po zamknięciu paragonu (paragon wydrukowany).');
+			return { replies: [], close: true };
+		}
+		if (ctx.printed && this.faults.silentAfterCommit) {
+			this.log(conn, 'info', 'Awaria: cisza po zamknięciu paragonu (paragon wydrukowany, brak odpowiedzi).');
+			return { replies: [], close: false };
+		}
+		return { replies: [frame], close: false };
+	}
+
+	// ─── Pomocnicze ─────────────────────────────────────────────────────────
+
+	/** Pola rozkazu (s. 54): kolejność dowolna, bez powtórzeń. */
+	fields(ctx: Ctx, allowed: string): Group {
+		return new Group(fieldParts(ctx), allowed);
+	}
+
+	/** Mechanizm drukujący poza paragonem (raporty). wybór: numery błędów z błędy s. 4. */
+	requirePrinter() {
+		if (this.faults.noPaper) throw new Fail(710);
+		if (this.faults.mechanism) throw new Fail(712);
+	}
+
+	/**
+	 * online s. 1: w drukarce online próba pozycji albo zakończenia paragonu bez papieru anuluje
+	 * paragon. wybór: kod odpowiedzi 710 (błędy s. 4); awaria mechanizmu (712) paragonu nie anuluje —
+	 * dokument mówi tylko o papierze.
+	 */
+	requirePaperInReceipt(conn: number) {
+		if (this.faults.noPaper) {
+			this.log(conn, 'info', 'Brak papieru przy paragonie — drukarka online anuluje paragon (online s. 1).');
+			this.cancelTx('brak papieru');
+			throw new Fail(710);
+		}
+		if (this.faults.mechanism) throw new Fail(712);
+	}
+
+	/**
+	 * Anulowanie paragonu. wybór: paragon bez pozycji nie jest drukowany ani liczony jako
+	 * anulowany (dokument milczy); numer paragonu się nie zmienia.
+	 */
+	cancelTx(reason = '') {
+		const tx = this.tx!;
+		this.tx = null;
+		this.lastOk = false;
+		this.lastCancelled = true;
+		if (!tx.items.length) return;
+		const sum = sumOf(tx.items.map((i) => i.value));
+		this.totals.cancelledCount += 1;
+		this.totals.cancelledSum += sum;
+		this.print('cancelled', 'PARAGON FISKALNY', [
+			...tx.items.flatMap((i) => this.itemText(i)),
+			center('PARAGON ANULOWANY'),
+			...(reason ? [center(`(${reason})`)] : [])
+		]);
+	}
+
+	itemText(i: Item): string[] {
+		const out = [lr(i.name, `${i.qty}${i.unit ? ` ${i.unit}` : ''} x${money(i.price)} ${money(i.gross)}${LETTERS[i.slot]}`), ...i.lines.map((l) => `  ${l}`)];
+		if (i.discount) {
+			const d = i.discount;
+			const label = d.desc || `${d.surcharge ? 'narzut' : 'rabat'}${d.percent !== null ? ` ${rateText(d.percent)}%` : ''}`;
+			out.push(lr(`  ${label}`, money(d.surcharge ? d.amount : -d.amount)));
+		}
+		return out;
+	}
+
+	print(kind: string, title: string, lines: string[], footer = '') {
+		const printNo = ++this.printNo;
+		const now = this.now();
+		this.tape_.print(printNo, kind, now, [
+			BANNER,
+			center('PROTOKÓŁ ElzabSTX — EMULACJA'),
+			lr('NIP 0000000000', `nr wydr.:${printNo}`),
+			center(title),
+			...lines,
+			lr(footer || 'KASA 1', fmtDateTime(now)),
+			center(`{PL} ${UNIQUE}`),
+			BANNER
+		]);
+	}
+
+	/** Zestawy YSR (s. 45–47), bit 0 = najmłodszy. Bity, których emulator nie prowadzi, są zerami. */
+	packages32(): Record<number, number[]> {
+		const paper = [...(this.faults.noPaper ? [1] : []), ...(this.faults.mechanism ? [2] : [])];
+		const receipt = [...(this.tx ? [8] : []), ...(this.lastCancelled ? [11] : []), ...(this.lastOk ? [14] : [])];
+		return { 2: paper, 4: receipt };
+	}
+
+	/**
+	 * Zestawy ySR (s. 156–163): 1 — 128 bitów, 2 — 128 bitów (68 otwarty paragon, 71 paragon
+	 * anulowany, 74 ostatnia transakcja zakończona prawidłowo), 3 — 32 bity (1 brak papieru,
+	 * 2 awaria, 5 drukarka sprawna, 6 bliski koniec papieru — ustawiany także przy braku).
+	 * wybór: zapis szesnastkowy wielkimi literami, uzupełniony zerami do pełnej szerokości zestawu.
+	 */
+	packagesOnline(): Record<number, { bits: number[]; width: number }> {
+		const f = this.faults;
+		return {
+			1: { bits: [], width: 128 },
+			2: { bits: [...(this.tx ? [68] : []), ...(this.lastCancelled ? [71] : []), ...(this.lastOk ? [74] : [])], width: 128 },
+			3: { bits: [...(f.noPaper ? [1, 6] : []), ...(f.mechanism ? [2] : []), ...(!f.noPaper && !f.mechanism ? [5] : [])], width: 32 }
+		};
+	}
+
+	commit(ctx: Ctx, total: number) {
+		const tx = this.tx!;
+		const groups = Array<number>(SLOTS).fill(0);
+		for (const i of tx.items) groups[i.slot] += i.value;
+		const tax = groups.map((g, i) => taxOf(g, this.vat[i]));
+		for (let i = 0; i < SLOTS; i++) {
+			this.totals.gross[i] += groups[i];
+			this.totals.tax[i] += tax[i];
+		}
+		this.totals.receipts += 1;
+		const number = ++this.receiptNo;
+		const paid = tx.payments.size ? [...tx.payments.entries()].sort(([a], [b]) => a - b).map(([, p]) => p) : [{ kind: 1, name: 'GOTÓWKA', value: total }];
+		// online s. 1–2: typ formy płatności przed nazwą, nazwa w nawiasie tylko gdy inna niż typ.
+		const label = (p: Pay) => `${PAYMENT_KINDS[p.kind]}${p.name.toUpperCase() === PAYMENT_KINDS[p.kind] ? '' : ` (${p.name})`}`;
+		this.print(
+			'receipt',
+			'PARAGON FISKALNY',
+			[
+				...tx.items.flatMap((i) => this.itemText(i)),
+				DIVIDER,
+				...groups.flatMap((g, i) => (g ? [lr(saleLabel(this.vat, i, ''), money(g))] : [])),
+				...groups.flatMap((g, i) => (g && this.vat[i] < EXEMPT ? [lr(`PTU ${LETTERS[i]} ${rateText(this.vat[i])} %`, money(tax[i]))] : [])),
+				lr('SUMA PTU', money(sumOf(tax))),
+				lr('SUMA PLN', money(total)),
+				DIVIDER,
+				...paid.filter((p) => p.value).map((p) => lr(`ZAPŁACONO ${label(p)}`, money(p.value))),
+				// wybór: wydruk reszty nie jest opisany — „RESZTA” z typem, gdy inny niż gotówka.
+				...[...tx.changes.values()].filter((p) => p.value).map((p) => lr(`RESZTA${p.kind === 1 ? '' : ` ${PAYMENT_KINDS[p.kind]}`}`, money(p.value)))
+			],
+			`#${number} KASA 1`
+		);
+		this.tx = null;
+		this.lastOk = true;
+		this.lastCancelled = false;
+		ctx.printed = true;
+	}
+}
+
+const CODE_PAGES_ELZAB: CodePage[] = ['cp1250', 'cp852', 'mazovia']; // <transmission_code_page> (s. 51)
+
+type Run = (this: Printer, ctx: Ctx) => void;
+
+/** Pozycja LIT po kontroli składni, przed kontrolą stanu i wartości. */
+type RawItem = { name: string; rate: string; qty: ReturnType<typeof quantity>; price: number; value: number; unit: string; lines: string[]; discount: { surcharge: boolean; amount: number | null; percent: number | null; desc: string } | null };
+
+function parseItem(content: string): RawItem {
+	const g = new Group(parts(content, R), 'ABCDEFGHIJK', 'G');
+	const name = g.need('A');
+	if (name !== '') text(name, 1, LINE_MAX, g.at('A'));
+	const rate = g.need('B');
+	if (!/^[A-G]$/.test(rate)) throw new Fail(12, g.at('B')); // <tax_rate_symbol> (s. 50)
+	const qty = quantity(g.need('C'), g.at('C'));
+	const unitPrice = price(g.need('D'), g.at('D'));
+	const value = price(g.need('E'), g.at('E'));
+	// wybór: pozycja korekcyjna (F = 0, s. 61; online s. 1 — tylko cała pozycja) nie jest emulowana.
+	if (g.has('F') && !bit(g.need('F'), g.at('F'))) throw new Fail(12, g.at('F'));
+	const unit = g.has('G') ? text(g.need('G'), 0, 6, g.at('G')) : ''; // <unit_name_max_len> (s. 10)
+	// <art_description> (s. 14): do trzech linii A/B/C. wybór: każda do <line_max_len>.
+	const lines = g.has('H') ? (() => {
+		const d = new Group(parts(g.need('H'), U), 'ABC', g.at('H'));
+		return ['A', 'B', 'C'].flatMap((k) => (d.has(k) ? [text(d.need(k), 0, LINE_MAX, d.at(k))] : []));
+	})() : [];
+	if (g.has('I') && g.has('J')) throw new Fail(14); // s. 61: I i J się wykluczają
+	if (g.has('K')) throw new Fail(3, g.at('K')); // s. 61: K tylko w urządzeniu aptecznym
+	let discount: RawItem['discount'] = null;
+	if (g.has('I')) {
+		// <discount_surcharge> (s. 22): A rabat/narzut US (B kwota | C procent) [US D opis].
+		const d = new Group(parts(g.need('I'), U), 'ABCD', g.at('I'));
+		const isDiscount = bit(d.need('A'), d.at('A'));
+		if (d.has('B') && d.has('C')) throw new Fail(14);
+		if (!d.has('B') && !d.has('C')) throw new Fail(2, d.at('B'));
+		const percent = d.has('C') ? decimal(d.need('C'), 2, false, d.at('C')) : null;
+		if (percent !== null && percent > 10000) throw new Fail(12, d.at('C')); // 0–100 (s. 11)
+		discount = {
+			surcharge: !isDiscount,
+			amount: d.has('B') ? price(d.need('B'), d.at('B')) : null,
+			percent,
+			desc: d.has('D') ? text(d.need('D'), 0, 40, d.at('D')) : '' // wybór: 40 znaków opisu (limit dla online nie podany)
+		};
+	}
+	return { name, rate, qty, price: unitPrice, value, unit, lines, discount };
+}
+
+const COMMANDS: Record<string, Run> = {
+	// s. 56: sprawdzenie możliwości wystawienia paragonu — wynik w polu B (0 = można).
+	LPC(ctx) {
+		const g = this.fields(ctx, 'A');
+		// wybór: emulator nie wystawia faktur, więc A = 0 (faktura) to „poza zakresem”.
+		if (g.has('A') && !bit(g.need('A'), 'A')) throw new Fail(12, 'A');
+		const code = this.tx ? 448 : this.faults.noPaper ? 710 : this.faults.mechanism ? 712 : this.vat.every((v) => v === INACTIVE) ? 412 : 0;
+		ctx.out.push(`B${code}`);
+	},
+	// s. 57: otwarcie paragonu. wybór: tylko tryb linia po linii; C = 1 (tryb blokowy) poza zakresem;
+	// Z i Y (s. 57, DF6 i ONLINE_ver_2) emulator traktuje jak pola nieznane.
+	LOR(ctx) {
+		const g = this.fields(ctx, 'C');
+		if (g.has('C') && bit(g.need('C'), 'C')) throw new Fail(12, 'C');
+		if (this.tx) throw new Fail(448);
+		this.tx = { items: [], payments: new Map(), changes: new Map() };
+		this.lastOk = false;
+		this.lastCancelled = false;
+	},
+	// s. 60–64: pozycje sprzedaży, jedna lub wiele w rozkazie. wybór: rozkaz jest niepodzielny —
+	// błąd dowolnej pozycji odrzuca cały rozkaz.
+	LIT(ctx) {
+		const list = fieldParts(ctx);
+		if (!list.length) throw new Fail(2, 'G');
+		for (const f of list) if (f.desc !== 'G') throw new Fail(f.desc === '' ? 18 : 3, f.desc);
+		const raw = list.map((f) => parseItem(f.content));
+		if (!this.tx) throw new Fail(449);
+		const tx = this.tx;
+		this.requirePaperInReceipt(ctx.conn);
+		const items: Item[] = raw.map((r) => {
+			if (r.name === '') throw new Fail(421);
+			if (artKey(r.name) === '') throw new Fail(480);
+			const slot = LETTERS.indexOf(r.rate);
+			if (this.vat[slot] === INACTIVE) throw new Fail(423);
+			if (r.qty.scaled === 0) throw new Fail(445);
+			if (r.price === 0) throw new Fail(443);
+			const gross = lineValue(r.price, r.qty.scaled);
+			if (gross !== r.value) throw new Fail(464, formatPrice(gross)); // s. 55, 61
+			if (gross === 0) throw new Fail(477);
+			let discount: Discount | null = null;
+			if (r.discount) {
+				// wybór: procent liczony od wartości pozycji i zaokrąglany do grosza połówką w górę.
+				const amount = r.discount.amount ?? Math.round((gross * r.discount.percent!) / 10000);
+				if (amount === 0) throw new Fail(437);
+				// wybór: rabat równy wartości pozycji lub większy to „rabat za duży”.
+				if (!r.discount.surcharge && amount >= gross) throw new Fail(435);
+				discount = { surcharge: r.discount.surcharge, percent: r.discount.percent, amount, desc: r.discount.desc };
+			}
+			const value = discount ? gross + (discount.surcharge ? discount.amount : -discount.amount) : gross;
+			return { name: r.name, slot, qty: r.qty.text, unit: r.unit, price: r.price, gross, discount, value, lines: r.lines };
+		});
+		tx.items.push(...items);
+	},
+	// s. 68–69: płatność w walucie ewidencyjnej; X — rodzaj formy płatności online (s. 32–33).
+	LBP(ctx) {
+		const k = new Group(parts(this.fields(ctx, 'K').need('K'), R), 'ABCDGX', 'K');
+		const slot = integer(k.need('A'), 1, 7, k.at('A')); // <base_payment_no_max_val> (s. 7)
+		const name = text(k.need('B'), 1, LINE_MAX - 22, k.at('B'));
+		const value = price(k.need('C'), k.at('C'));
+		const isPayment = k.has('D') ? bit(k.need('D'), k.at('D')) : true;
+		const mode = k.has('G') ? integer(k.need('G'), 1, 3, k.at('G')) : 1;
+		const kind = k.has('X') ? integer(k.need('X'), 1, 10, k.at('X')) : 1;
+		if (kind === 3) throw new Fail(12, k.at('X'));
+		if (!this.tx) throw new Fail(449);
+		// wybór: płatności i reszty to osobne rejestry na każdy numer płatności A.
+		const reg = isPayment ? this.tx.payments : this.tx.changes;
+		const current = reg.get(slot)?.value ?? 0;
+		const next = mode === 1 ? value : mode === 2 ? current + value : current - value;
+		if (next < 0) throw new Fail(479);
+		reg.set(slot, { kind, name, value: next });
+	},
+	// s. 79: zamknięcie (R A suma) albo anulowanie (R B).
+	LCL(ctx) {
+		const r = new Group(parts(this.fields(ctx, 'R').need('R'), R), 'AB', 'R');
+		if (r.has('A') && r.has('B')) throw new Fail(14);
+		if (r.has('B')) {
+			if (r.need('B') !== '') throw new Fail(6, r.at('B'));
+			if (!this.tx) throw new Fail(449);
+			// wybór: anulowanie bez papieru przechodzi (dokument mówi o pozycji i zakończeniu).
+			this.cancelTx();
+			return;
+		}
+		const total = price(r.need('A'), r.at('A'));
+		if (!this.tx) throw new Fail(449);
+		if (!this.tx.items.length) throw new Fail(482);
+		this.requirePaperInReceipt(ctx.conn);
+		const sum = sumOf(this.tx.items.map((i) => i.value));
+		if (total !== sum) throw new Fail(465);
+		if (sum <= 0) throw new Fail(1008);
+		const tx = this.tx;
+		if (tx.payments.size || tx.changes.size) {
+			const balance = sumOf([...tx.payments.values()].map((p) => p.value)) - sumOf([...tx.changes.values()].map((p) => p.value));
+			if (balance !== sum) throw new Fail(475);
+		}
+		this.commit(ctx, sum);
+	},
+	// s. 84–85: numer ostatnio wystawionego paragonu.
+	SER(ctx) {
+		this.fields(ctx, '');
+		ctx.out.push(`J${this.receiptNo}`);
+	},
+	// s. 85–86: totalizery sprzedaży A–G od ostatniego raportu dobowego.
+	STR(ctx) {
+		this.fields(ctx, '');
+		ctx.out.push(`K${[...LETTERS].map((l, i) => `${l}${formatPrice(this.totals.gross[i])}`).join(R)}`);
+	},
+	// s. 164: liczniki ilościowe online. wybór: liczniki, których emulator nie prowadzi, mają 0.
+	SQR(ctx) {
+		const kind = integer(this.fields(ctx, 'A').need('A'), 1, 21, 'A');
+		const values: Record<number, number> = { 1: this.totals.receipts, 2: this.totals.cancelledCount, 6: this.dailyReports.length + 1, 10: this.printNo };
+		ctx.out.push(`A${kind}`, `B${values[kind] ?? 0}`);
+	},
+	// s. 88: numer następnego raportu dobowego.
+	RNR(ctx) {
+		this.fields(ctx, '');
+		ctx.out.push(`A${this.dailyReports.length + 1}`);
+	},
+	// s. 102: odczyt stawek; '=' zwolniona, '?' nieużywana (s. 11–12).
+	FTR(ctx) {
+		this.fields(ctx, '');
+		ctx.out.push(`A${[...LETTERS].map((l, i) => `${l}${rateField(this.vat[i])}`).join(R)}`);
+	},
+	// s. 102: zapis stawek. wybór: wszystkie siedem subpól obowiązkowe; stawka do 99,99;
+	// numery błędów 412/413/414 z błędy s. 2 dobrane po opisie.
+	FTW(ctx) {
+		const a = new Group(parts(this.fields(ctx, 'A').need('A'), R), LETTERS, 'A');
+		const next = [...LETTERS].map((l) => {
+			const v = a.need(l);
+			if (v === '=') return EXEMPT;
+			if (v === '?') return INACTIVE;
+			const n = decimal(v, 2, true, a.at(l));
+			if (n > 9999) throw new Fail(12, a.at(l));
+			return n;
+		});
+		if (this.tx || this.totals.receipts || this.totals.cancelledCount) throw new Fail(414);
+		if (next.every((v) => v === INACTIVE)) throw new Fail(412);
+		if (next.every((v, i) => v === this.vat[i])) throw new Fail(413);
+		this.vat = next;
+		this.print('vat', 'ZMIANA STAWEK PTU', next.map((v, i) => lr(`PTU ${LETTERS[i]}`, vatLabel(v))));
+	},
+	// s. 102: numer unikatowy.
+	FNR(ctx) {
+		this.fields(ctx, '');
+		ctx.out.push(`B${UNIQUE}`);
+	},
+	// s. 132 i 45–47: bajty statusu, zestawy po 32 bity (8 znaków hex).
+	YSR(ctx) {
+		const g = this.fields(ctx, 'R');
+		const p = this.packages32();
+		const pick = g.has('R') ? [integer(g.need('R'), 1, 6, 'R')] : [1, 2, 3, 4, 5, 6]; // <status_package_no_max_val> (s. 10)
+		for (const n of pick) ctx.out.push(`SA${n}${R}B${hexBits(p[n] ?? [], 32)}`);
+	},
+	// s. 170–171 i 156–163: bajty statusu online — zestawy 1–2 po 128 bitów, 3 — 32 bity.
+	ySR(ctx) {
+		const g = this.fields(ctx, 'R');
+		const p = this.packagesOnline();
+		const pick = g.has('R') ? [integer(g.need('R'), 1, 3, 'R')] : [1, 2, 3];
+		for (const n of pick) ctx.out.push(`SA${n}${R}B${hexBits(p[n].bits, p[n].width)}`);
+	},
+	// s. 132–133: ostatni błąd rozkazu z komputera (także przyczyna anulowania paragonu).
+	YLE(ctx) {
+		this.fields(ctx, '');
+		ctx.out.push(`T${this.lastError.code}`);
+		if (this.lastError.info !== null) ctx.out.push(`G${this.lastError.info}`);
+	},
+	// s. 133: tekst błędu. Teksty emulatora są własne (nie z urządzenia).
+	YER(ctx) {
+		const t = text(this.fields(ctx, 'T').need('T'), 0, 20, 'T');
+		ctx.out.push(`T${t}`, `U${ERROR_TEXT[Number(t)] ?? `BŁĄD ${t}`}`);
+	},
+	// s. 165 i 153–154: zdalny wydruk. Emulowany tylko raport fiskalny dobowy (I = 1, J = 1).
+	RRP(ctx) {
+		const g = this.fields(ctx, 'IJO');
+		const kind = integer(g.need('I'), 1, 17, 'I');
+		const dest = integer(g.need('J'), 1, 2, 'J');
+		// wybór: zabronione rodzaje (s. 153: 2, 7, 11, 13–17 dla drukarek online) i rodzaje
+		// nieemulowane odrzuca błąd 502 (błędy s. 4) — dokument nie podaje numeru.
+		if (kind !== 1 || dest !== 1) throw new Fail(502);
+		if (g.has('O')) throw new Fail(3, 'O'); // s. 154: dla raportu dobowego pole pominięte
+		// wybór: raport przy otwartym paragonie — 448 (błędy s. 3, „paragon otwarty”).
+		if (this.tx) throw new Fail(448);
+		this.requirePrinter();
+		// wybór: powtórzony raport zerowy nie jest odrzucany — dokument nie opisuje takiej odmowy.
+		const now = this.now();
+		const entry: Daily = { no: this.dailyReports.length + 1, date: fmtDate(now), totals: this.totals };
+		this.dailyReports.push(entry);
+		this.print('daily', `RAPORT FISKALNY DOBOWY NR ${entry.no}`, [lr('DATA', entry.date), DIVIDER, ...salesBlock(this.vat, entry.totals), DIVIDER, ...receiptCounters(entry.totals)]);
+		this.totals = emptyTotals();
+		// wybór: numeracja paragonów od nowa w każdej dobie — paragon wskazuje się parą
+		// „numer doby, numer paragonu” (s. 87, 154).
+		this.receiptNo = 0;
+	},
+	// s. 166 i 152–153: raport okresowy online. Emulowane rodzaje 1 (szczegółowy) i 3 (skrócony).
+	RPP(ctx) {
+		const g = this.fields(ctx, 'EFGS');
+		const kind = integer(g.need('E'), 1, 8, 'E');
+		if (kind === 4) throw new Fail(12, 'E');
+		const range = new Group(parts(g.need('F'), R), 'ABCDEF', 'F');
+		if (g.has('S')) bit(g.need('S'), 'S');
+		// s. 44 (<settlement_auth>): pola G nie wolno przesyłać dla raportów innych niż rozliczeniowe.
+		if (g.has('G') && kind !== 2 && kind !== 8) throw new Fail(14);
+		// wybór: raporty rozliczeniowe (2, 8) i zdarzeń (5–7) nie są emulowane — błąd 502.
+		if (kind !== 1 && kind !== 3) throw new Fail(502);
+		const kinds = ['A', 'B', 'C', 'E'].filter((k) => range.has(k));
+		if (kinds.length !== 1 || range.has('D') !== kinds[0].startsWith('C') || range.has('F') !== kinds[0].startsWith('E')) throw new Fail(14);
+		const ymd = (v: string, at: string) => {
+			if (!/^\d{6}$/.test(v)) throw new Fail(8, at);
+			const [y, m, d] = [Number(v.slice(0, 2)), Number(v.slice(2, 4)), Number(v.slice(4))];
+			const dt = new Date(2000 + y, m - 1, d);
+			if (m < 1 || m > 12 || dt.getDate() !== d) throw new Fail(12, at);
+			return fmtDate(dt);
+		};
+		let reports = this.dailyReports;
+		let label: string;
+		if (range.has('B')) {
+			const v = range.need('B');
+			if (!/^\d{4}$/.test(v)) throw new Fail(8, range.at('B')); // <month_type> YYMM (s. 11)
+			const [y, m] = [2000 + Number(v.slice(0, 2)), Number(v.slice(2))];
+			if (m < 1 || m > 12) throw new Fail(12, range.at('B'));
+			const now = this.now();
+			// wybór: miesiąc bieżący i przyszły to „niezakończony miesiąc” (507, błędy s. 4).
+			if (y * 12 + m >= now.getFullYear() * 12 + now.getMonth() + 1) throw new Fail(507);
+			const prefix = `${y}-${String(m).padStart(2, '0')}-`;
+			reports = reports.filter((d) => d.date.startsWith(prefix));
+			label = `MIESIĘCZNY ${prefix.slice(0, 7)}`;
+		} else if (range.has('C')) {
+			const [a, b] = [integer(range.need('C'), 1, 999_999_999, range.at('C')), integer(range.need('D'), 1, 999_999_999, range.at('D'))];
+			if (b < a) throw new Fail(501);
+			reports = reports.filter((d) => d.no >= a && d.no <= b);
+			label = `NR ${a} – ${b}`;
+		} else if (range.has('E')) {
+			const [a, b] = [ymd(range.need('E'), range.at('E')), ymd(range.need('F'), range.at('F'))];
+			if (b < a) throw new Fail(500);
+			reports = reports.filter((d) => d.date >= a && d.date <= b);
+			label = `${a} – ${b}`;
+		} else label = 'CAŁOŚĆ';
+		if (this.tx) throw new Fail(448);
+		if (!reports.length) throw new Fail(503);
+		this.requirePrinter();
+		const sum = emptyTotals();
+		for (const d of reports) addTotals(sum, d.totals);
+		this.print('periodic', `RAPORT OKRESOWY ${kind === 1 ? 'SZCZEGÓŁOWY' : 'SKRÓCONY'}`, [
+			lr('ZAKRES', label),
+			lr('RAPORTY DOBOWE', `${reports[0].no} – ${reports.at(-1)!.no}`),
+			DIVIDER,
+			...(kind === 1 ? reports.flatMap((d) => [lr(`RAPORT DOBOWY NR ${d.no}`, d.date), ...salesBlock(this.vat, d.totals), DIVIDER]) : []),
+			center('PODSUMOWANIE'),
+			...salesBlock(this.vat, sum),
+			DIVIDER,
+			...receiptCounters(sum)
+		]);
+	}
+};
+
+const ELZAB_CONTROLS: Control[] = [
+	{ key: 'noPaper', label: 'Brak papieru (pozycja i zamknięcie anulują paragon, błąd 710)', type: 'checkbox', group: 'fault' },
+	{ key: 'mechanism', label: 'Awaria mechanizmu (błąd 712, paragon zostaje)', type: 'checkbox', group: 'fault' },
+	{ key: 'refuseCommand', label: 'Odmów rozkazu', type: 'text', group: 'fault', placeholder: 'np. LCL' },
+	{ key: 'refuseCode', label: 'Kodem', type: 'number', group: 'fault', min: 1, max: 65535 },
+	{ key: 'delaySeconds', label: 'Opóźnienie [s]', type: 'number', group: 'fault', min: 0, max: 120, step: 0.5 },
+	{ key: 'busy', label: 'Zajęta — każdy rozkaz dostaje status SL', type: 'checkbox', group: 'fault' },
+	{ key: 'silentAfterCommit', label: 'Cisza po zamknięciu paragonu (paragon wydrukowany)', type: 'checkbox', group: 'fault' },
+	{ key: 'dropAfterCommit', label: 'Zerwanie połączenia po zamknięciu paragonu', type: 'checkbox', group: 'fault' },
+	{ key: 'offline', label: 'Nie odpowiada (cisza na wszystko)', type: 'checkbox', group: 'fault' },
+	{
+		key: 'badCrc',
+		label: 'Zła suma CRC16 w odpowiedzi',
+		type: 'select',
+		group: 'fault',
+		options: [
+			['off', 'wyłączona'],
+			['replies', 'każda odpowiedź']
+		]
+	},
+	{
+		key: 'codePage',
+		label: 'Strona kodowa transmisji (<transmission_code_page>, s. 51)',
+		type: 'select',
+		group: 'setting',
+		options: CODE_PAGES_ELZAB.map((c) => [c, CODE_PAGE_LABELS[c]])
+	}
+];
