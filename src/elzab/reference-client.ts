@@ -13,11 +13,21 @@ const RS = '\x1e';
 export type Line = { name: string; rate: string; vat: string; qty: string; price: number };
 /** Płatność: rodzaj online `X` (s. 32–33: 1 gotówka, 2 karta, 4–10), nazwa, kwota w groszach. */
 export type Payment = { kind: number; name: string; amount: number };
+/** Dana klienta e-paragonu (`LCD`, s. 86–87): typ 1–6 (s. 42–43), wartość, bit druku na paragonie. */
+export type CustomerData = { type: number; value: string; print?: boolean };
+/**
+ * E-paragon (ONLINE_ver_2 i nowsze). [customer] — co najmniej jedna dana klienta: bez niej drukarka nie ma adresata
+ * (wybór emulatora, dokument zostawia decyzję Serwerowi Producenta, s. 88). [electronicOnly] — `LOR` z Z = 1 (bez papieru);
+ * bez tego paragon wychodzi też na papierze. [qr] — `LOR` z Y = 1 (kod QR z linkiem).
+ */
+export type EReceipt = { customer: CustomerData[]; electronicOnly?: boolean; qr?: boolean };
+/** [delivered] — `YJR` wskazuje ten paragon (`null` — odczyt się nie udał); [paper] — czy paragon wyszedł na papierze. */
+export type EReceiptOutcome = { delivered: boolean | null; paper: boolean };
 /** Paragon. [change] — reszta w gotówce, w groszach. [nip] — NIP nabywcy (`LNP`, s. 73). */
-export type Receipt = { lines: Line[]; payments: Payment[]; change?: number; nip?: string };
+export type Receipt = { lines: Line[]; payments: Payment[]; change?: number; nip?: string; ereceipt?: EReceipt };
 
 export type Outcome =
-	| { result: 'printed'; receiptNo: number; day: number }
+	| { result: 'printed'; receiptNo: number; day: number; ereceipt?: EReceiptOutcome }
 	| { result: 'not_printed'; reason: string }
 	| { result: 'manual'; reason: string };
 
@@ -135,6 +145,9 @@ export type ClientOptions = {
 	/** Ile razy ponowić rozkaz po `SL` (p. s. 9: nie przyjęty) i ile odczekać [ms]. */
 	busyRetries?: number;
 	busyWaitMs?: number;
+	/** Ile razy odczytać `YJR` po e-paragonie, zanim uznamy go za niepotwierdzony (domyślnie 4), i ile odczekać między odczytami [ms] (500). */
+	yjrReads?: number;
+	yjrWaitMs?: number;
 	/** Pierwszy command_id. Musi rosnąć także po restarcie sterownika, stąd domyślnie z zegara. */
 	firstId?: number;
 };
@@ -187,6 +200,11 @@ export class ElzabClient {
 		if (!lineMax) return { ok: false, reason: `brak długości linii (XHR n): ${describe(printing)}` };
 		this.lineMax = lineMax;
 
+		if (receipt.ereceipt) {
+			// s. 141: stan usługi e-paragonu z drukarki; wyłączona usługa przy Z = 1 zostawiłaby klienta bez dokumentu.
+			const state = await this.ask(`YSS${GS}A1`);
+			if (state.kind !== 'ok' || int(field(state.fields, 'C')) !== 1) return { ok: false, reason: `usługa e-paragonu (YSS): ${state.kind === 'ok' ? `stan ${field(state.fields, 'C')}` : describe(state)}` };
+		}
 		const rates = await this.ask('FTR');
 		const table = rates.kind === 'ok' ? (field(rates.fields, 'A') ?? '').split(RS) : [];
 		const possible = await this.ask('LPC');
@@ -201,7 +219,13 @@ export class ElzabClient {
 		const before = await this.snapshot();
 		if (!before) return { result: 'not_printed', reason: 'brak odczytu stanu przed paragonem' };
 		const total = receiptTotal(receipt);
-		const steps = ['LOR'];
+		const e = receipt.ereceipt;
+		const steps: string[] = [];
+		// Dane klienta trwają w drukarce po paragonie, a dokument nie mówi, kiedy drukarka je zapomina (s. 86–87):
+		// przed KAŻDĄ sprzedażą kasujemy wszystkie typy, także gdy to zwykły paragon — inaczej niósłby e-mail poprzedniego
+		// klienta i drukarka wysłałaby drugi e-dokument na jego adres. Typy tej sprzedaży (jeśli to e-paragon) zapisujemy w tej samej ramce.
+		steps.push(this.customerFrame(e?.customer ?? []));
+		steps.push(`LOR${e?.electronicOnly ? `${GS}Z1` : ''}${e?.qr ? `${GS}Y1` : ''}`);
 		if (receipt.nip) steps.push(`LNP${GS}OA${receipt.nip}`); // wybór: zaraz po LOR, przed pozycjami (s. 73 milczy)
 		// Jedna pozycja na rozkaz: niepodzielność wielu pozycji nie jest opisana (s. 60).
 		for (const l of receipt.lines) steps.push(`LIT${GS}GA${l.name}${RS}B${l.rate}${RS}C${l.qty}${RS}D${formatPrice(l.price)}${RS}E${formatPrice(lineTotal(l))}`);
@@ -209,11 +233,23 @@ export class ElzabClient {
 		if (receipt.change) steps.push(`LBP${GS}KA1${RS}BRESZTA${RS}C${formatPrice(receipt.change)}${RS}D0${RS}X1`);
 		for (const step of steps) {
 			const a = await this.ask(step);
-			if (a.kind !== 'ok') return this.resolve(before, total, false, `${step.slice(0, 3)}: ${describe(a)}`);
+			// Drukarka sprzed ONLINE_ver_2 nie zna LCD (błąd 1), więc nie ma też gdzie trzymać danych klienta — przy zwykłym
+			// paragonie to nie przeszkoda. Przy e-paragonie brak LCD to odmowa, bo adresata nie da się przekazać.
+			if (a.kind === 'error' && a.code === '1' && step.startsWith('LCD') && !e) {
+				this.note('LCD: drukarka nie zna rozkazu (starsza niż ONLINE_ver_2) — brak danych klienta do skasowania');
+				continue;
+			}
+			if (a.kind !== 'ok') return this.resolve(before, total, false, `${step.slice(0, 3)}: ${describe(a)}`, e);
 		}
 		// LCL|RA wysyłany raz: bez SL-ponowienia i bez powtórki po błędzie.
 		const closed = await this.send(`LCL${GS}RA${formatPrice(total)}`, this.opts.commitTimeoutMs ?? 10_000);
-		return this.resolve(before, total, true, closed.kind === 'ok' ? null : `LCL: ${describe(closed)}`);
+		return this.resolve(before, total, true, closed.kind === 'ok' ? null : `LCL: ${describe(closed)}`, e);
+	}
+
+	/** `LCD` z danymi tej sprzedaży i pustą wartością dla pozostałych typów 1–6 (pusta wartość kasuje, s. 86). */
+	private customerFrame(mine: CustomerData[]): string {
+		const byType = new Map(mine.map((c) => [c.type, c]));
+		return `LCD${[1, 2, 3, 4, 5, 6].map((t) => `${GS}AA${t}${RS}B${byType.get(t)?.value ?? ''}${RS}C${byType.get(t)?.print ? 1 : 0}`).join('')}`;
 	}
 
 	/**
@@ -221,7 +257,7 @@ export class ElzabClient {
 	 * gdy przyszła odpowiedź z pustym błędem i własnym id. Paragon otwarty jest anulowany, a wynik
 	 * `LCL|RB` nie rozstrzyga niczego — rozstrzyga ponowny odczyt (S1 audytu).
 	 */
-	private async resolve(before: Snapshot, total: number, sent: boolean, failure: string | null): Promise<Outcome> {
+	private async resolve(before: Snapshot, total: number, sent: boolean, failure: string | null, e?: EReceipt): Promise<Outcome> {
 		const why = failure ?? 'odpowiedź bez błędu';
 		let bits = await this.status();
 		if (!bits) return { result: 'manual', reason: `${why}; brak odczytu ySR` };
@@ -229,6 +265,8 @@ export class ElzabClient {
 			this.note(`otwarty paragon — LCL|RB: ${describe(await this.ask(`LCL${GS}RB`))}`);
 			bits = await this.status();
 			if (!bits || bit(bits, 2, 68)) return { result: 'manual', reason: `${why}; paragon dalej otwarty` };
+			// Dane klienta z anulowanego paragonu zostają w drukarce (s. 86 milczy) — kasujemy je od razu, nie dopiero przy następnej sprzedaży.
+			this.note(`po anulowaniu — LCD kasujące: ${describe(await this.ask(this.customerFrame([])))}`);
 		}
 		const after = await this.snapshot();
 		if (!after) return { result: 'manual', reason: `${why}; brak odczytu stanu po paragonie` };
@@ -238,7 +276,21 @@ export class ElzabClient {
 		const evidence = `SER ${before.receiptNo}→${after.receiptNo}, paragony +${d.receipts}, anulowane +${d.cancelled}, kwota +${formatPrice(d.gross)}, bit 74 ${bit(bits, 2, 74) ? 1 : 0}`;
 		if (sent && d.no === 1 && d.receipts === 1 && d.cancelled === 0 && d.gross === total && bit(bits, 2, 74)) {
 			if (failure) this.note(`${failure}, ale dowody: paragon wyszedł (${evidence})`);
-			return { result: 'printed', receiptNo: after.receiptNo, day: after.day };
+			if (!e) return { result: 'printed', receiptNo: after.receiptNo, day: after.day };
+			// s. 88: YJR wskazuje ostatni paragon przesłany do Serwera Producenta; samo przyjęcie LCL niczego nie dowodzi.
+			// Dokument nie mówi, kiedy YJR się aktualizuje, więc jeden odczyt bez zmiany nie dowodzi niedostarczenia: czytamy
+			// kilka razy. `delivered: false` znaczy „po tylu odczytach YJR nie wskazuje tego paragonu”, nie „na pewno nie wysłany”.
+			let delivered: boolean | null = null;
+			const reads = this.opts.yjrReads ?? 4;
+			for (let i = 0; i < reads && delivered !== true; i++) {
+				if (i > 0) await Bun.sleep(this.opts.yjrWaitMs ?? 500);
+				const sentTo = await this.ask(`YJR${GS}A`);
+				const pair = sentTo.kind === 'ok' ? field(sentTo.fields, 'A') : undefined;
+				if (pair !== undefined) delivered = int(sub(pair, 'A')) === after.receiptNo && int(sub(pair, 'B')) === after.day;
+			}
+			const paper = !e.electronicOnly;
+			if (!paper && delivered !== true) return { result: 'manual', reason: `paragon w pamięci (${evidence}), ale e-paragon ${delivered === false ? 'nie dostarczony' : 'bez odczytu YJR'} i papier nie wyszedł (Z = 1) — klient bez dokumentu` };
+			return { result: 'printed', receiptNo: after.receiptNo, day: after.day, ereceipt: { delivered, paper } };
 		}
 		if (failure && d.no === 0 && d.receipts === 0 && d.gross === 0 && (d.cancelled === 0 || d.cancelled === 1)) return { result: 'not_printed', reason: `${failure} (${evidence})` };
 		return { result: 'manual', reason: `${why}; dowody niezgodne: ${evidence}` };
@@ -263,6 +315,16 @@ export class ElzabClient {
 		const paid = r.payments.reduce((s, p) => s + p.amount, 0) - (r.change ?? 0);
 		if (r.payments.length && paid !== total) return { ok: false, reason: `płatności ${formatPrice(paid)} ≠ suma ${formatPrice(total)}` };
 		if (r.nip !== undefined && !printable(r.nip, this.lineMax)) return { ok: false, reason: 'NIP nabywcy' };
+		const e = r.ereceipt;
+		if (e) {
+			if (!e.customer.length) return { ok: false, reason: 'e-paragon: brak danych klienta (LCD) — drukarka nie ma adresata' };
+			const seen = new Set<number>();
+			for (const c of e.customer) {
+				if (!Number.isInteger(c.type) || c.type < 1 || c.type > 6 || seen.has(c.type)) return { ok: false, reason: `e-paragon: typ danej klienta ${c.type} (1–6, bez powtórzeń)` };
+				seen.add(c.type);
+				if (!printable(c.value, c.type === 1 ? 20 : 200)) return { ok: false, reason: `e-paragon: wartość danej typu ${c.type} (1–${c.type === 1 ? 20 : 200} znaków drukowalnych)` };
+			}
+		}
 		return { ok: true };
 	}
 

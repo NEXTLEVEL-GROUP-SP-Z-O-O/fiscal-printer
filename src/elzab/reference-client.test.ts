@@ -20,7 +20,7 @@ async function rig(faults: Partial<Faults & { codePage: string }> = {}) {
 	const emu = startElzab({ host: '127.0.0.1', port: 0 });
 	const p: Printer = emu.printer;
 	p.setFaults(faults);
-	const client = new ElzabClient(tcp('127.0.0.1', emu.port), { timeoutMs: 400, commitTimeoutMs: 400, busyRetries: 2, busyWaitMs: 20, firstId: 100 });
+	const client = new ElzabClient(tcp('127.0.0.1', emu.port), { timeoutMs: 400, commitTimeoutMs: 400, busyRetries: 2, busyWaitMs: 20, yjrWaitMs: 5, firstId: 100 });
 	return {
 		p,
 		client,
@@ -196,5 +196,122 @@ describe('scenariusze S1–S11 audytu: bez drugiego paragonu i bez fałszywego s
 		using r = await rig({ badCrc: 'replies' });
 		expect((await r.client.print(RECEIPT)).result).toBe('not_printed');
 		expect(r.p.tape).toHaveLength(0);
+	});
+});
+
+describe('e-paragon (LCD, LOR Z/Y, YSS, YJR) — klient referencyjny', () => {
+	const E = (extra: object = {}): Receipt => ({ ...RECEIPT, ereceipt: { customer: [{ type: 2, value: 'klient@example.invalid', print: true }], ...extra } });
+
+	test('kontrola: usługa wyłączona (YSS stan 0) → odmowa przed pobraniem pieniędzy, nic nie jedzie do drukarki', async () => {
+		using r = await rig({ edocServiceOff: true });
+		const c = await r.client.check(E());
+		expect(c).toEqual({ ok: false, reason: 'usługa e-paragonu (YSS): stan 0' });
+		expect(r.client.log).toEqual([]);
+		expect(await r.client.print(E({ electronicOnly: true }))).toEqual({ result: 'not_printed', reason: 'usługa e-paragonu (YSS): stan 0' });
+		expect(r.p.totals.receipts).toBe(0);
+	});
+
+	test('kontrola własna: brak danych klienta, zły typ, powtórzony typ, za długi telefon', async () => {
+		using r = await rig();
+		const reason = async (customer: object[]) => {
+			const c = await r.client.check({ ...RECEIPT, ereceipt: { customer: customer as never } });
+			return c.ok ? '' : c.reason;
+		};
+		expect(await reason([])).toContain('brak danych klienta');
+		expect(await reason([{ type: 7, value: 'x' }])).toContain('typ danej klienta 7');
+		expect(await reason([{ type: 2, value: 'a' }, { type: 2, value: 'b' }])).toContain('bez powtórzeń');
+		expect(await reason([{ type: 1, value: '1'.repeat(21) }])).toContain('1–20');
+		expect(await reason([{ type: 1, value: '1'.repeat(20) }])).toBe('');
+		expect(r.p.customer.size).toBe(0); // sama kontrola niczego nie zapisuje w drukarce
+	});
+
+	test('papier i e-paragon: wyszedł, YJR wskazuje ten paragon, papier TAK, dane klienta wydrukowane', async () => {
+		using r = await rig();
+		const out = await r.client.print(E());
+		expect(out).toEqual({ result: 'printed', receiptNo: 1, day: 1, ereceipt: { delivered: true, paper: true } });
+		expect(r.receipts()).toBe(1);
+		expect(r.p.tape.find((d) => d.kind === 'receipt')!.lines).toContain('DANE KLIENTA EMAIL klient@example.invalid');
+	});
+
+	test('tylko elektroniczny (Z = 1): bez papieru, dostarczony → wyszedł z paper false', async () => {
+		using r = await rig();
+		const out = await r.client.print(E({ electronicOnly: true }));
+		expect(out).toEqual({ result: 'printed', receiptNo: 1, day: 1, ereceipt: { delivered: true, paper: false } });
+		expect(r.receipts()).toBe(0);
+	});
+
+	for (const fault of ['edocServerDown', 'edocBadId'] as const) {
+		test(`${fault} i Z = 1: paragon w pamięci, papieru brak, YJR bez zmian → ręcznie (klient bez dokumentu), drugiego paragonu nie ma`, async () => {
+			using r = await rig({ [fault]: true });
+			const out = await r.client.print(E({ electronicOnly: true }));
+			expect(out.result).toBe('manual');
+			expect(out.result === 'manual' && out.reason).toContain('nie dostarczony');
+			expect(r.p.totals.receipts).toBe(1);
+			expect(r.receipts()).toBe(0);
+		});
+		test(`${fault} bez Z: papier wyszedł, delivered false — sterownik wie, że e-paragonu klient nie dostał`, async () => {
+			using r = await rig({ [fault]: true });
+			const out = await r.client.print(E());
+			expect(out).toEqual({ result: 'printed', receiptNo: 1, day: 1, ereceipt: { delivered: false, paper: true } });
+			expect(r.receipts()).toBe(1);
+		});
+	}
+
+	test('dane poprzedniego klienta są kasowane: drugi paragon z innym typem nie niesie starego e-maila', async () => {
+		using r = await rig();
+		await r.client.print(E());
+		const out = await r.client.print({ ...RECEIPT, ereceipt: { customer: [{ type: 1, value: '500100200' }] } });
+		expect(out.result).toBe('printed');
+		expect([...r.p.customer.keys()]).toEqual([1]);
+		const last = r.p.tape.filter((d) => d.kind === 'edoc').at(-1)!;
+		expect(last.lines).toContain('Dane klienta (LCD): 1:500100200');
+	});
+
+	test('zerwanie po LCL: paragon wyszedł, odpowiedź zgubiona — rozstrzygnięcie z liczników i YJR, jeden paragon', async () => {
+		using r = await rig({ dropAfterCommit: true });
+		const out = await r.client.print(E());
+		expect(out).toEqual({ result: 'printed', receiptNo: 1, day: 1, ereceipt: { delivered: true, paper: true } });
+		expect(r.receipts()).toBe(1);
+	});
+
+	test('zwykły paragon bez e-paragonu: wynik bez pola ereceipt, YJR nie jest odczytywany, dane klienta skasowane przed sprzedażą', async () => {
+		using r = await rig();
+		const out = await r.client.print(RECEIPT);
+		expect(out).toEqual({ result: 'printed', receiptNo: 1, day: 1 });
+		expect('ereceipt' in out).toBe(false);
+		expect(r.p.customer.size).toBe(0);
+		// kontrola pozytywna: ramki rozkazów są w dzienniku (LCL poszło), a `YJR` do drukarki w ogóle nie trafiło
+		const rx = r.p.journal.filter((e) => e.kind === 'rx').map((e) => e.text);
+		expect(rx.some((t) => t.includes('LCL<GS>RA'))).toBe(true);
+		expect(rx.some((t) => t.includes('YJR'))).toBe(false);
+	});
+
+	test('e-paragon, potem zwykły paragon: drugi nie niesie e-maila pierwszego i nie tworzy drugiego e-dokumentu (S12)', async () => {
+		using r = await rig();
+		expect((await r.client.print(E())).result).toBe('printed');
+		expect(r.p.customer.size).toBe(1); // drukarka trzyma dane po paragonie — to wariant gorszy emulatora
+		const second = await r.client.print(RECEIPT);
+		expect(second).toEqual({ result: 'printed', receiptNo: 2, day: 1 });
+		expect(r.p.customer.size).toBe(0);
+		const receipts = r.p.tape.filter((d) => d.kind === 'receipt');
+		expect(receipts).toHaveLength(2);
+		expect(receipts[0].lines).toContain('DANE KLIENTA EMAIL klient@example.invalid');
+		expect(receipts[1].lines.some((l) => l.includes('DANE KLIENTA') || l.includes('klient@example.invalid'))).toBe(false);
+		expect(r.p.tape.filter((d) => d.kind === 'edoc')).toHaveLength(1);
+	});
+
+	test('paragon anulowany po LCD: dane klienta kasowane od razu, nie dopiero przy następnej sprzedaży', async () => {
+		using r = await rig({ refuseCommand: 'LIT', refuseCode: 460 });
+		const out = await r.client.print(E());
+		expect(out.result).toBe('not_printed');
+		expect(r.p.customer.size).toBe(0);
+		expect(r.client.log.some((l) => l.startsWith('po anulowaniu — LCD kasujące: ok'))).toBe(true);
+	});
+
+	test('drukarka bez LCD (błąd 1, starsza niż ONLINE_ver_2): zwykły paragon przechodzi, e-paragon nie (brak adresata)', async () => {
+		using r = await rig({ refuseCommand: 'LCD', refuseCode: 1 });
+		expect((await r.client.print(RECEIPT)).result).toBe('printed');
+		expect(r.client.log.some((l) => l.includes('nie zna rozkazu'))).toBe(true);
+		expect((await r.client.print(E())).result).toBe('not_printed');
 	});
 });

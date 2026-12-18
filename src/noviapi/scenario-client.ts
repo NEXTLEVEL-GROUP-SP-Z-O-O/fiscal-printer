@@ -4,7 +4,7 @@
 // (potwierdzenie) → GET ?timeout aż do DONE/ERROR — tak, jak opisuje docs/noviapi.md.
 // open()/line() tylko budują koszyk po stronie klienta: drukarka NoviAPI nie zna otwartej
 // transakcji, więc scenariusze na niej oparte są zadeklarowane w `unsupported`.
-import type { CreateRig, Item, Res, ScenarioClient } from '../core/scenario.ts';
+import type { CreateRig, Delivery, ESale, Item, Res, ScenarioClient } from '../core/scenario.ts';
 import { Wire } from '../core/wire.ts';
 import { sequence } from '../thermal/protocol.ts';
 import { rawRequest, responseParser, type HttpResponse } from './http.ts';
@@ -102,14 +102,25 @@ export function articleOf(item: Item) {
 	return { article };
 }
 
+/** `request.e_document.status` → los e-dokumentu według odpowiedzi drukarki. */
+function edocOf(r: HttpResponse | null): { delivery: Delivery } {
+	const status: string | undefined = r?.json?.request?.e_document?.status;
+	if (!status) return { delivery: 'unknown' };
+	if (status.endsWith('_sent')) return { delivery: 'sent' };
+	if (status.endsWith('_added_to_db')) return { delivery: 'pending' };
+	return { delivery: 'failed' };
+}
+
 const dmy = (d: Date) => `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
 
 export const createRig: CreateRig = async (start) => {
 	let t = start.getTime();
 	const printer = new Printer(() => new Date(t));
-	const tcp = startNoviapi({ host: '127.0.0.1', port: 0, printer });
+	// Oczekiwanie na wysyłkę e-paragonu (domyślnie do 30 s) skrócone 100×; stany (PENDING) bez zmian.
+	const tcp = startNoviapi({ host: '127.0.0.1', port: 0, printer, timeScale: 0.01 });
 	const novi = new NoviClient(tcp.port);
 	let basket: Item[] | null = null;
+	let lastEdocId: string | null = null;
 
 	const status = async (type: string) => {
 		const o = await novi.document('status', { status: { type } });
@@ -196,7 +207,21 @@ export const createRig: CreateRig = async (start) => {
 			return r ? { ok: r.status === 200 } : { ok: false, noReply: true };
 		},
 		glued: () => ping(Uint8Array.from([...rawRequest('GET', '/api/v1'), ...rawRequest('GET', '/api/v1', { headers: { connection: 'close' } })]), 2),
-		ping: async () => (await ping(rawRequest('GET', '/api/v1', { headers: { connection: 'close' } }), 1))[0]
+		ping: async () => (await ping(rawRequest('GET', '/api/v1', { headers: { connection: 'close' } }), 1))[0],
+		// `protocol` zawsze jawnie (jak klient referencyjny): bez pola drukarka bierze protokół ze swojej konfiguracji, której sterownik nie czyta,
+		// a przy `MF` identyfikator spoza cyfr kończy się błędem 1522 (docs/noviapi.md). Identyfikator z liter celowo: bez jawnego `protocol` scenariusz pada na drukarce skonfigurowanej na MF.
+		// noviapi.json, e_document_obj: tryb wysyłki wybiera klient. Wariant „tylko elektroniczny, a przy awarii
+		// serwera do bufora” = no_print_send_later; z papierem zawsze = always_print_and_send_later.
+		async eSale(total, paperToo): Promise<ESale> {
+			const body = { receipt: { items: [articleOf({ name: 'Mleko', qty: '1', slot: 0, price: 349 })], payments: [{ cash: { value: zloty(total) } }], summary: { total: zloty(total), pay_in: zloty(total) }, buyer: { e_document: { transaction_id: 'scenariusz-1', protocol: 'NOVITUS', print_send_mode: paperToo ? 'always_print_and_send_later' : 'no_print_send_later' } } } };
+			const o = await novi.document('receipt', body);
+			lastEdocId = o.id;
+			return { res: resultOf(o), ...edocOf(o.final) };
+		},
+		async eLookup() {
+			const r = lastEdocId ? await novi.settle('receipt', lastEdocId) : null;
+			return edocOf(r).delivery;
+		}
 	};
 
 	return {
@@ -206,6 +231,9 @@ export const createRig: CreateRig = async (start) => {
 			else if (fault === 'dropAfterCommit') printer.setFaults({ dropAfterPut: on });
 			else printer.setFaults({ responseDelaySeconds: on ? 0.3 : 0 });
 		},
+		setEdocFault: (fault, on) => printer.setFaults({ [fault]: on }),
+		edocConfigs: { 'protokół drukarki MF': () => printer.setFaults({ edocDefaultProtocol: 'MF' }) },
+		retryEdocs: () => void printer.retryEdocuments(),
 		tape: () => printer.tape,
 		totals: () => printer.totals,
 		setVat: (values) => printer.setVat(values),

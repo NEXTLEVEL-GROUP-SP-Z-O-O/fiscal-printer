@@ -5,6 +5,7 @@
 import {
 	FieldError,
 	PROTO,
+	Refuse,
 	corruptCrc,
 	errFrame,
 	okFrame,
@@ -17,6 +18,7 @@ import {
 	showBytes,
 	type Parsed
 } from './protocol.ts';
+import { EDOC_CONTROLS, EDOC_FAULT_TYPES, NO_EDOC_FAULTS, edocFaultsOf, type EdocFaults } from '../core/edoc.ts';
 import { Journal, type JournalEntry } from '../core/journal.ts';
 import { BANNER, DIVIDER, Tape, center, fmtDate, fmtDateTime, lr, money, pad2, type TapeDoc } from '../core/tape.ts';
 import {
@@ -37,6 +39,7 @@ import {
 	type Totals
 } from '../core/vat.ts';
 import { pickTyped, type Control, type Device, type DeviceView } from '../core/web.ts';
+import { EDOC_BUFFER, Edoc, POSNET_EDOC_DEFAULTS, POSNET_EDOC_CONTROLS, POSNET_EDOC_FAULT_TYPES, type PosnetEdocFaults } from './edoc.ts';
 
 export type { JournalEntry, TapeDoc };
 
@@ -98,7 +101,8 @@ export type Faults = {
 	dropAfterTrend: boolean;
 	badCrc: 'off' | 'all' | 'trend';
 	offline: boolean;
-};
+} & EdocFaults &
+	PosnetEdocFaults;
 
 export const NO_FAULTS: Faults = {
 	mechanism: 0,
@@ -108,7 +112,9 @@ export const NO_FAULTS: Faults = {
 	silentAfterTrend: false,
 	dropAfterTrend: false,
 	badCrc: 'off',
-	offline: false
+	offline: false,
+	...NO_EDOC_FAULTS,
+	...POSNET_EDOC_DEFAULTS
 };
 
 const POSNET_CONTROLS: Control[] = [
@@ -136,10 +142,13 @@ const POSNET_CONTROLS: Control[] = [
 			['all', 'każda odpowiedź'],
 			['trend', 'tylko odpowiedź na trend']
 		]
-	}
+	},
+	...EDOC_CONTROLS,
+	...POSNET_EDOC_CONTROLS
 ];
 
-export type Reply = { frame: Uint8Array | null; delayMs: number; close: boolean };
+/** [settleHa] — rekord bufora, którego wysyłka kończy się z tą odpowiedzią (po `delayMs` serwer woła `finishSend`). */
+export type Reply = { frame: Uint8Array | null; delayMs: number; close: boolean; settleHa?: number };
 
 type Line = { name: string; slot: number; price: number; qty: number; total: number };
 /** Forma płatności z `trpayment` (s. 314); `change` = flaga `re` (wypłata reszty). */
@@ -168,12 +177,6 @@ const PAYMENT_LABELS: Record<number, string> = {
 };
 
 
-class Refuse extends Error {
-	constructor(public code: number) {
-		super(`refused ${code}`);
-	}
-}
-
 type Ok = Extract<Parsed, { ok: true }>;
 type Exec = (p: Ok, now: Date) => string[] | Uint8Array;
 
@@ -194,6 +197,22 @@ export class Printer implements Device {
 	lastDocSeq = 0;
 	lastDailyWasZero = false;
 	startedAt = '';
+	/** E-dokument (eParagon): usługa, bufor i rekordy — src/posnet/edoc.ts. Pole przed `commands`, które je czyta. */
+	readonly edoc: Edoc = new Edoc({
+		now: () => this.now(),
+		faults: () => this.faults,
+		tape: this.tape_,
+		inTransaction: () => this.tx !== null,
+		lastDocSeq: () => this.lastDocSeq,
+		lastReceiptSeq: () => this.lastDocByType.get(0) ?? 0,
+		timeScale: () => this.edocTimeScale
+	});
+	/** Skala czasu oczekiwania na wysyłkę e-dokumentu (`--time-scale`, testy); nie dotyczy pozostałych opóźnień awarii. */
+	edocTimeScale = 1;
+	/** Czas [ms], o który ostatni `trend` z deklaracją IDZ opóźnia odpowiedź (oczekiwanie na serwer e-dokumentu, s. 15 i 330). */
+	private edocDelayMs = 0;
+	/** Rekord, którego wysyłka kończy się odpowiedzią na ostatni `trend` (po opóźnieniu) — `Reply.settleHa`. */
+	private edocSettleHa: number | undefined;
 	private replies: { token: string; frame: Uint8Array }[] = [];
 
 	constructor(
@@ -224,6 +243,7 @@ export class Printer implements Device {
 		this.lastDocSeq = 0;
 		this.lastDailyWasZero = false;
 		this.tape_.clear();
+		this.edoc.reset();
 		this.replies = [];
 		this.startedAt = fmtDateTime(this.now());
 		this.periodStart = this.startedAt;
@@ -249,6 +269,10 @@ export class Printer implements Device {
 		}
 		if (!(next.delaySeconds >= 0 && next.delaySeconds <= 120)) throw new Error('Opóźnienie: 0–120 s.');
 		if (!['off', 'all', 'trend'].includes(next.badCrc)) throw new Error('Zły CRC: off, all albo trend.');
+		if (!(next.edocSendDelaySeconds >= 0 && next.edocSendDelaySeconds <= 120)) throw new Error('Oczekiwanie na serwer e-paragonu: 0–120 s.');
+		if (![0, 4251, 4252, 4253, 4254].includes(next.edocTrendError)) throw new Error('Błąd trend e-paragonu: 0 albo 4251–4254.');
+		if (!['after', 'before'].includes(next.edocTrendErrorWhen)) throw new Error('Błąd trend e-paragonu: after albo before.');
+		if (!['digits', 'TN', 'YN', 'lower'].includes(next.edocBoolFormat)) throw new Error('Postać BOOL: digits, TN, YN albo lower.');
 		this.faults = {
 			mechanism: next.mechanism,
 			refuseCommand: next.refuseCommand,
@@ -257,7 +281,12 @@ export class Printer implements Device {
 			silentAfterTrend: !!next.silentAfterTrend,
 			dropAfterTrend: !!next.dropAfterTrend,
 			badCrc: next.badCrc,
-			offline: !!next.offline
+			offline: !!next.offline,
+			...edocFaultsOf(next),
+			edocSendDelaySeconds: next.edocSendDelaySeconds,
+			edocTrendError: next.edocTrendError,
+			edocTrendErrorWhen: next.edocTrendErrorWhen,
+			edocBoolFormat: next.edocBoolFormat
 		};
 		this.log(0, 'info', `Awarie: ${JSON.stringify(this.faults)}`);
 	}
@@ -272,6 +301,7 @@ export class Printer implements Device {
 			transaction: this.tx
 				? { lines: this.tx.lines.length, total: this.tx.lines.reduce((s, l) => s + l.total, 0) }
 				: null,
+			edoc: { on: this.edoc.on, ...this.edoc.counts() },
 			counters: {
 				receipts: this.totals.receipts,
 				cancelled: this.totals.cancelledCount,
@@ -296,11 +326,12 @@ export class Printer implements Device {
 			counters:
 				`Paragony: ${c.receipts} · anulowane: ${c.cancelled} · raporty dobowe: ${c.dailyReports}` +
 				` · dokumenty w pamięci chronionej: ${c.documents}` +
+				` · e-dokumenty: usługa ${s.edoc.on ? 'włączona' : 'wyłączona'}, wysłane ${s.edoc.ok}, do ponowienia ${s.edoc.fi}, niewysłane ${s.edoc.ft}, zarezerwowane ${s.edoc.re}` +
 				(s.transaction ? ` · OTWARTA TRANSAKCJA (${s.transaction.lines} poz.)` : ''),
 			vat: s.vat,
 			controls: POSNET_CONTROLS,
-			values: { ...this.faults },
-			faultDefaults: { ...NO_FAULTS },
+			values: { ...this.faults, edocRetry: false },
+			faultDefaults: { ...NO_FAULTS, edocRetry: false },
 			resetHint:
 				'Reset czyści taśmę, liczniki, raporty i transakcję, przywraca stawki A 23 / B 8 / C 5 / D 0 / G zw. Awarie i dziennik zostają.',
 			keys: [],
@@ -312,8 +343,7 @@ export class Printer implements Device {
 
 	/** Pola z formularza strony; typy sprawdza `pickTyped`, wartości `setFaults`. */
 	applySettings(body: Record<string, unknown>) {
-		this.setFaults(
-			pickTyped<Faults>(body, {
+		const { edocRetry, ...faults } = pickTyped<Faults & { edocRetry: boolean }>(body, {
 				mechanism: 'number',
 				refuseCommand: 'string',
 				refuseCode: 'number',
@@ -321,13 +351,28 @@ export class Printer implements Device {
 				silentAfterTrend: 'boolean',
 				dropAfterTrend: 'boolean',
 				badCrc: 'string',
-				offline: 'boolean'
-			})
-		);
+				offline: 'boolean',
+				...EDOC_FAULT_TYPES,
+				...POSNET_EDOC_FAULT_TYPES
+			});
+		this.setFaults(faults);
+		if (edocRetry) this.retryEdocuments();
+	}
+
+	/** Ponawia wysyłkę rekordów bufora e-dokumentów o stanie 2 (strona, test); zwraca liczbę zmienionych. */
+	retryEdocuments(): number {
+		const n = this.edoc.retry(this.now());
+		this.log(0, 'info', `E-dokumenty: ponowiono wysyłkę, zmienionych rekordów ${n}.`);
+		return n;
 	}
 
 	press(): void {
 		throw new Error('POSNET w emulacji nie ma klawiatury.');
+	}
+
+	/** Odpowiedź na `trend` z oczekiwaniem właśnie poszła: wysyłka tego rekordu ma wynik (`Reply.settleHa`). */
+	finishSend(ha: number) {
+		this.edoc.settle(this.now(), ha);
 	}
 
 	/** Obsługuje zawartość jednej ramki (bajty między STX i ETX) z połączenia [conn]. */
@@ -338,6 +383,10 @@ export class Printer implements Device {
 			return { frame: null, delayMs: 0, close: false };
 		}
 
+		// wysyłki e-dokumentów, których czas minął, kończą się przed każdym poleceniem (edocSendDelaySeconds)
+		this.edoc.settle(this.now());
+		this.edocDelayMs = 0;
+		this.edocSettleHa = undefined;
 		const parsed = parseFrame(content);
 		let id = 'ERR';
 		const token = parsed.token;
@@ -370,7 +419,7 @@ export class Printer implements Device {
 		if (token && id !== 'rpt') this.remember(token, frame);
 
 		const f = this.faults;
-		const delayMs = f.delaySeconds * 1000;
+		const delayMs = f.delaySeconds * 1000 + this.edocDelayMs;
 		if (trendExecuted && f.dropAfterTrend) {
 			this.log(conn, 'info', 'Awaria: zerwanie połączenia po trend (paragon wydrukowany).');
 			return { frame: null, delayMs: 0, close: true };
@@ -381,7 +430,7 @@ export class Printer implements Device {
 		}
 		const out = f.badCrc === 'all' || (f.badCrc === 'trend' && id === 'trend') ? corruptCrc(frame) : frame;
 		this.log(conn, 'tx', `${delayMs ? `[+${f.delaySeconds} s] ` : ''}${showBytes(out)}${out === frame ? '' : '   (zły CRC — awaria)'}`);
-		return { frame: out, delayMs, close: false };
+		return { frame: out, delayMs, close: false, settleHa: this.edocSettleHa };
 	}
 
 	private remember(token: string, frame: Uint8Array) {
@@ -461,6 +510,9 @@ export class Printer implements Device {
 		// s. 221, s. 222 — oba rozkazy są rozkazami POSNET w tej specyfikacji.
 		hardwarecfgrep: { params: [], run: (_p, now) => this.configReport('RAPORT KONFIGURACJI', now) },
 		commcfgrep: { params: [], run: (_p, now) => this.configReport('RAPORT KONFIGURACJI WEJŚCIA/WYJŚCIA', now) },
+		// s. 228: raport konfiguracji eDokumentu (niefiskalny wydruk).
+		eparagonrep: { params: [], run: (_p, now) => this.edocReport(now) },
+		...this.edoc.commands(),
 		// s. 384: `!` przed identyfikatorem to tryb asynchroniczny (s. 15), parser go zdejmuje.
 		sprn: { params: [], run: () => [`pr${this.faults.mechanism}`] },
 		// s. 385: ds 0 gotowość / 3 błąd; tl 1 = transakcja zajęta przez PC1.
@@ -600,6 +652,12 @@ export class Printer implements Device {
 			throw new Refuse(E.TR_END_PAYMENT); // uwaga 3, bez trpayment: jak dotąd
 		}
 		this.requireMechanism();
+		// Błąd 4251–4254 PRZED wydrukiem (`edocTrendError`): nic nie wyszło, transakcja i deklaracja IDZ zostają otwarte.
+		const edocError = this.edoc.trendError();
+		if (edocError?.when === 'before') {
+			this.edocDelayMs = this.edoc.sendDelay(this.edoc.planDeclared()!) * 1000;
+			throw new Refuse(edocError.code);
+		}
 
 		const lines = this.tx.lines;
 		const gross = Array<number>(SLOTS).fill(0);
@@ -611,6 +669,11 @@ export class Printer implements Device {
 		}
 		this.totals.receipts += 1;
 		const seq = this.nextDoc(0);
+		// s. 334: deklaracja `eparagonidznext` dotyczy tego paragonu; od wyniku wysyłki zależy papier.
+		const declared = this.edoc.planDeclared();
+		// Błąd 4251–4254 PO wydruku: paragon wyszedł na papierze i jest w pamięci, e-dokument nie; polecenie odpowiada błędem.
+		const plan = declared && edocError ? this.edoc.planFailed(declared.rec, edocError.code) : declared;
+		if (plan) this.edocDelayMs = this.edoc.sendDelay(plan) * 1000;
 		const body = [
 			...this.header(seq, 'PARAGON'),
 			...lines.map((l) => {
@@ -627,8 +690,42 @@ export class Printer implements Device {
 			...settlementLines(this.tx.payments, sum, autoChange),
 			...this.footer(String(this.totals.receipts).padStart(5, '0'), now)
 		];
-		this.print(seq, 'receipt', now, body);
+		if (!plan || plan.paper) this.print(seq, 'receipt', now, body);
+		if (plan) {
+			this.edoc.register(plan, seq, now, body);
+			if (plan.rec.settle) this.edocSettleHa = plan.rec.ha;
+		}
+		else this.edoc.remember(seq, body);
 		this.tx = null;
+		if (plan?.error) throw new Refuse(plan.error);
+		return [];
+	}
+
+	/**
+	 * s. 228: raport konfiguracji eDokumentu. Wiersze „Konfiguracja” i „Nowe/Zaległe/Czas ważności” z przykładu
+	 * nie mają opisu składni; wybór: status, adres i flagi pisane wprost, harmonogram z wartościami przykładu
+	 * (`eparagonscheduleset` nie jest emulowany), jeden wiersz na rekord bufora: `#hd IDZ data`.
+	 */
+	private edocReport(now: Date): string[] {
+		this.requireMechanism();
+		const c = this.edoc.config;
+		const seq = this.nextDoc(5);
+		const flag = (v: boolean) => (v ? 'T' : 'N');
+		this.print(seq, 'config', now, [
+			...this.header(seq, 'RAPORT E-PARAGONU — EMULACJA'),
+			lr('Usługa', this.edoc.on ? 'aktywna' : 'nieaktywna'),
+			center('SERWER DOMYŚLNY'),
+			`Adres: ${c.ad || 'brak'}`,
+			`Ustawienia: ct=${c.ct} gi=${flag(c.gi)} ft=${flag(c.ft)} td=${flag(c.td)} hd=${flag(c.hd)} ex=${flag(c.ex)} gb=${flag(c.gb)} ts=${c.ts} tt=${c.tt}`,
+			// wybór: harmonogram ponowień (s. 342–343) nie jest emulowany — raport tylko to zaznacza.
+			lr('Harmonogram ponowień', 'nieemulowany'),
+			DIVIDER,
+			center('BUFOR REKORDÓW'),
+			lr('Zajęte miejsca', `${this.edoc.buffer.length}/${EDOC_BUFFER}`),
+			lr('Nadpisywanie najstarszych', this.edoc.override ? 'TAK' : 'NIE'),
+			...this.edoc.buffer.map((r) => lr(`#${r.ha} ${r.id}`, r.rd.slice(0, 16).replace('T', ' '))),
+			...this.footer('', now)
+		]);
 		return [];
 	}
 

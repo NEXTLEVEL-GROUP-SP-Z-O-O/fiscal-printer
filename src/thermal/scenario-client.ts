@@ -136,7 +136,9 @@ export const createRig: CreateRig = async (start) => {
 			zeroDailyRepeat: '36',
 			noPaper: '1037'
 		},
-		unsupported: {},
+		unsupported: {
+			eDocument: 'e-paragon w protokole klasycznym (rozkazy obsługi e-paragonu, novitus-113-online.pdf s. 58–62, tryby wysyłki przy zamknięciu s. 116, błędy s. 299–300) jest poza zakresem zlecenia TO-2019 — emulator Thermal go nie obsługuje; e-dokument obsługuje emulacja NoviAPI (noviapi.json, e_document_obj)'
+		},
 		stop: () => {
 			wire?.end();
 			tcp.stop();

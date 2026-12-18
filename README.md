@@ -22,6 +22,7 @@ bun test
 | `--elzab-port N` | 9200 | gniazdo ELZAB (ElzabSTX); dokument nie podaje portu domyślnego |
 | `--noviapi-port N` | 8888 | serwer HTTP Novitus NoviAPI |
 | `--web N` | 9180 | strona z taśmą, dziennikiem i awariami |
+| `--time-scale X` | 1 | skala czasu oczekiwania na wysyłkę e-paragonu w POSNET i NoviAPI (domyślnie do 30 s przy serwerze bez odpowiedzi, 2 s przy osiągalnym): `0.1` = dziesięć razy krócej, `0` = bez czekania; semantyka stanów (rekord st0, PENDING) bez zmian |
 | `--lan` | wyłączone | nasłuch na 0.0.0.0 zamiast 127.0.0.1 — **bez żadnego hasła**; każdy w sieci może drukować i zmieniać stan |
 
 Port 0 = losowy wolny. Po starcie każda drukarka wypisuje jeden wiersz, który czytają testy programów sprzedaży:
@@ -36,7 +37,7 @@ ELZAB_EMULATOR_READY printer=127.0.0.1:53203 web=http://127.0.0.1:53186/?device=
 
 | Katalog | Protokół | Dokument | Opis rozkazów |
 |---|---|---|---|
-| `src/posnet` | POSNET Online (ramka `STX … #CRC ETX`) | `posnet-pot-i-dev-37.pdf` | komentarze w `src/posnet/printer.ts`, [docs/posnet.md](docs/posnet.md) |
+| `src/posnet` | POSNET Online (ramka `STX … #CRC ETX`) | `posnet-pot-i-dev-37.pdf` | komentarze w `src/posnet/printer.ts`, [docs/posnet.md](docs/posnet.md), e-paragon: [docs/zgodnosc-posnet.md](docs/zgodnosc-posnet.md) |
 | `src/thermal` | Novitus Thermal, „protokół klasyczny” (`ESC P … ESC \`, suma XOR) | `novitus-113-online.pdf` | [docs/thermal.md](docs/thermal.md) |
 | `src/elzab` | ELZAB ElzabSTX, drukarki online (`STX … FS … CRC16 ETX`, CRC-16/ARC) | `elzab-stx-drukarki.pdf`, `elzab-stx-podstawy.pdf`, `elzab-drukarki-online.pdf` | [docs/elzab.md](docs/elzab.md) |
 | `src/noviapi` | Novitus NoviAPI 1.0.4 (REST/JSON po HTTP, token JWT, kolejka rozkazów) | `noviapi.json` | [docs/noviapi.md](docs/noviapi.md) — także awarie |
@@ -58,15 +59,16 @@ Każda drukarka ma osobny stan (stawki, liczniki, taśma, awarie). Wspólne czę
 | zerwanie po zatwierdzeniu | po `trend` | po `$e` / `$x` / `$y` | po `LCL` |
 | zła suma kontrolna w odpowiedzi | CRC (wszystkie albo `trend`) | odpowiedzi z sumą (`@s`, `2#X`, `50#X`, `?l`) | CRC16 każdej odpowiedzi |
 | cisza | „nie mówi Online” | „nie odpowiada” (także ENQ i DLE) | „nie odpowiada”; status `SL` na wszystko — „zajęta” |
+| e-paragon: usługa wyłączona / serwer nieosiągalny / serwer odrzuca identyfikator | tak (`eparagon…`, `idznext`) + „ponów teraz” | — (Thermal bez e-paragonu); w NoviAPI (`buyer.e_document`) jak obok | tak (`LCD`, `LOR` Z/Y, `YSS`, `YJR`); bez bufora, więc bez „ponów” |
 
 ## Testy
 
-`bun test` uruchamia testy każdej drukarki (reguły z numerem strony PDF) i wspólne scenariusze `src/core/scenarios.test.ts` — ten sam zestaw dla każdego protokołu: paragon, anulowanie, raporty, zerwane połączenie, brak papieru, odmowy, numer ostatniego paragonu. Drukarka bez klienta scenariuszy (`src/<id>/scenario-client.ts`) daje czerwony test. Lista kroków do sprawdzenia na prawdziwej drukarce: [docs/test-na-urzadzeniu.md](docs/test-na-urzadzeniu.md).
+`bun test` uruchamia testy każdej drukarki (reguły z numerem strony PDF) i wspólne scenariusze `src/core/scenarios.test.ts` — ten sam zestaw dla każdego protokołu: paragon, anulowanie, raporty, zerwane połączenie, brak papieru, odmowy, numer ostatniego paragonu, e-paragon (S8: tylko niezmienniki wspólne dla POSNET, NoviAPI i ELZAB; Thermal deklaruje brak z numerem strony). Drukarka bez klienta scenariuszy (`src/<id>/scenario-client.ts`) daje czerwony test. Lista kroków do sprawdzenia na prawdziwej drukarce: [docs/test-na-urzadzeniu.md](docs/test-na-urzadzeniu.md).
 
 ## Czego symulator nie dowodzi
 
 - Że prawdziwa drukarka zachowuje się tak samo. Tam, gdzie dokument milczy, emulator wybiera (komentarze „wybór” w kodzie) — sterownik nie może na tym polegać.
-- Niczego o fiskalizacji, pamięci fiskalnej, JPK ani e-paragonach — tych rozkazów nie ma.
+- Niczego o fiskalizacji, pamięci fiskalnej ani JPK — tych rozkazów nie ma. E-paragon (eDokument) emulują POSNET, NoviAPI i ELZAB (nie Thermal) według opisów w `docs/` — bez pomiaru na prawdziwej drukarce; jego niejednoznaczności i wybory są w `docs/zgodnosc-*.md`.
 - Zgodności z innymi modelami i wersjami oprogramowania (np. długość nazwy towaru 40 albo 60 znaków).
 - Obsługi kaucji, faktur, kasjerów i protokołu XML — poza zakresem; dla ELZAB także ElzabESC, kas wirtualnych, pozycji korekcyjnych i rabatów `LDS`/`LIS` (w NoviAPI emulowane są paragon, raporty, odczyt stanu, kolejka i token).
 - Działania przez RS-232/USB — tylko TCP.

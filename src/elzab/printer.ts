@@ -3,6 +3,7 @@
 // specs/elzab-drukarki-online.pdf („online s.”), numery błędów wg specs/elzab-stx-bledy-drukarki.pdf
 // („błędy s.”). Gdzie dokumenty milczą, decyzja emulatora stoi w komentarzu „wybór”.
 import { CODE_PAGE_LABELS, decodeText, encodeText, type CodePage } from '../core/codepage.ts';
+import { EDOC_CONTROLS, NO_EDOC_FAULTS, edocFaultsOf, edocTapeLines, reach, type EdocFaults } from '../core/edoc.ts';
 import { Journal, type JournalEntry } from '../core/journal.ts';
 import { BANNER, DIVIDER, Tape, center, fmtDate, fmtDateTime, lr, money, type TapeDoc } from '../core/tape.ts';
 import {
@@ -74,6 +75,7 @@ export const ERROR_TEXT: Record<number, string> = {
 	465: 'SUMA SIĘ NIE ZGADZA',
 	475: 'PŁATNOŚCI SIĘ NIE BILANSUJĄ',
 	477: 'WARTOŚĆ POZYCJI ZERO',
+	466: 'BRAK OSTATNIEGO PARAGONU',
 	479: 'UJEMNA PŁATNOŚĆ',
 	480: 'NAZWA BEZ ZNAKÓW',
 	482: 'PARAGON BEZ POZYCJI',
@@ -118,6 +120,17 @@ export type Faults = {
 	clientMode: boolean;
 	/** Usługa protokołu na sockecie z szyfrowaniem (`YiR`, s. 155). */
 	encryption: boolean;
+} & EdocFaults & {
+	/**
+	 * wybór: Serwer Producenta przyjmuje każdy paragon, także bez danych klienta (s. 88 zostawia decyzję serwerowi) — wariant
+	 * gorszy dla sterownika, bo przesunięcie `YJR` nie dowodzi, że klient dostał e-dokument. `false`: tylko paragon z danymi klienta.
+	 */
+	edocServerAcceptsAll: boolean;
+	/**
+	 * wybór: ile pierwszych odczytów `YJR` po zamknięciu paragonu zwraca jeszcze stary stan (dokument nie mówi, kiedy `YJR` się
+	 * aktualizuje, s. 88). Domyślnie 1 — wariant gorszy dla sterownika; 0 = natychmiast przy `LCL`.
+	 */
+	edocYjrLagReads: number;
 };
 
 export const NO_FAULTS: Faults = {
@@ -140,7 +153,10 @@ export const NO_FAULTS: Faults = {
 	staleReply: false,
 	training: false,
 	clientMode: false,
-	encryption: false
+	encryption: false,
+	...NO_EDOC_FAULTS,
+	edocServerAcceptsAll: true,
+	edocYjrLagReads: 1
 };
 
 export type Out = { replies: Uint8Array[]; close: boolean };
@@ -156,7 +172,13 @@ export class Session {
 type Discount = { surcharge: boolean; percent: number | null; amount: number; desc: string };
 type Item = { name: string; slot: number; qty: string; unit: string; price: number; gross: number; discount: Discount | null; value: number; lines: string[] };
 type Pay = { kind: number; name: string; value: number };
-type Tx = { items: Item[]; payments: Map<number, Pay>; changes: Map<number, Pay>; nip: string[] };
+/** Wybór e-paragonu z `LOR` (s. 57–58): `only` — pole Z = 1, `qr` — pole Y = 1. */
+type TxEdoc = { only: boolean; qr: boolean };
+type Tx = { items: Item[]; payments: Map<number, Pay>; changes: Map<number, Pay>; nip: string[]; edoc?: TxEdoc };
+/** Dana klienta z `LCD` (s. 86–87): wartość niepusta i bit druku na końcu paragonu. */
+type CustomerData = { value: string; print: boolean };
+/** Para identyfikująca paragon: numer w dobie i numer doby fiskalnej (s. 87–88). */
+type ReceiptRef = { no: number; day: number };
 type Daily = { no: number; date: string; totals: Totals };
 /** [closing] — kwota z `LCL|RA`, gdy rozkaz próbował zamknąć paragon (awaria foreignReceipt). */
 type Ctx = { fields: string[]; out: string[]; printed: boolean; conn: number; closing?: number };
@@ -208,6 +230,19 @@ export class Printer implements Device {
 	pendingPrintout = false;
 	/** Wstrzymane zamknięcie paragonu (awaria lateCommit). */
 	pendingCommit: { data: Uint8Array; h: Header; conn: number } | null = null;
+	/**
+	 * Dane klienta dla e-paragonu (`LCD`, typy 1–6). wybór: trwają po zamknięciu i anulowaniu paragonu,
+	 * aż zostaną skasowane pustą wartością — dokument mówi tylko, że można je wprowadzić przed paragonem
+	 * i w jego trakcie, nie mówi, kiedy drukarka je zapomina; przyjęty jest wariant gorszy dla sterownika.
+	 */
+	customer = new Map<number, CustomerData>();
+	/** Ostatni paragon, który drukarka przesłała do Serwera Producenta (`YJR`, s. 88); `null` = zera (brak informacji). */
+	delivered: ReceiptRef | null = null;
+	/** Przesunięcie `YJR` jeszcze niewidoczne dla odczytu (`edocYjrLagReads`): [reads] odczytów zwróci jeszcze [delivered]. */
+	private lagging: { ref: ReceiptRef; reads: number } | null = null;
+	/** Linki z kodu QR wydrukowanego na paragonie (`dER`, s. 87), klucz `doba/numer`; ostatni osobno. */
+	qrLinks = new Map<string, string>();
+	lastQr: string | null = null;
 	startedAt = '';
 	sleep: (ms: number) => Promise<void> = (ms) => Bun.sleep(ms);
 	private journal_: Journal;
@@ -248,6 +283,11 @@ export class Printer implements Device {
 		this.lastOk = false;
 		this.pendingPrintout = false;
 		this.pendingCommit = null;
+		this.customer.clear();
+		this.delivered = null;
+		this.lagging = null;
+		this.qrLinks.clear();
+		this.lastQr = null;
 		this.tape_.clear();
 		this.startedAt = fmtDateTime(this.now());
 		this.log(0, 'info', 'Stan drukarki zresetowany.');
@@ -260,6 +300,7 @@ export class Printer implements Device {
 
 	setFaults(input: Partial<Faults & { codePage: string }>) {
 		const next = { ...this.faults, ...input };
+		if (!Number.isInteger(next.edocYjrLagReads) || next.edocYjrLagReads < 0 || next.edocYjrLagReads > 10) throw new Error('Opóźnienie YJR: całkowita liczba odczytów 0–10.');
 		if (!/^[A-Za-z]{0,3}$/.test(next.refuseCommand)) throw new Error('Rozkaz: deskryptor do trzech liter, np. LCL.');
 		if (!/^[A-Za-z]{0,3}$/.test(next.paperOutOn)) throw new Error('Koniec papieru przy rozkazie: deskryptor do trzech liter, np. LCL.');
 		if (!Number.isInteger(next.refuseCode) || next.refuseCode < 1 || next.refuseCode > 65535) throw new Error('Kod odmowy: liczba całkowita 1–65535.');
@@ -289,7 +330,10 @@ export class Printer implements Device {
 			staleReply: !!next.staleReply,
 			training: !!next.training,
 			clientMode: !!next.clientMode,
-			encryption: !!next.encryption
+			encryption: !!next.encryption,
+			...edocFaultsOf(next),
+			edocServerAcceptsAll: !!next.edocServerAcceptsAll,
+			edocYjrLagReads: next.edocYjrLagReads
 		};
 		this.log(0, 'info', `Awarie: ${JSON.stringify(this.faults)} · strona kodowa ${CODE_PAGE_LABELS[this.codePage]}`);
 	}
@@ -317,6 +361,11 @@ export class Printer implements Device {
 				training: 'boolean',
 				clientMode: 'boolean',
 				encryption: 'boolean',
+				edocServiceOff: 'boolean',
+				edocServerDown: 'boolean',
+				edocBadId: 'boolean',
+				edocServerAcceptsAll: 'boolean',
+				edocYjrLagReads: 'number',
 				codePage: 'string'
 			})
 		);
@@ -336,6 +385,7 @@ export class Printer implements Device {
 			counters:
 				`Ostatni paragon (SER): ${this.receiptNo} · wydruki: ${this.printNo} · raporty dobowe: ${this.dailyReports.length}` +
 				` · ostatni błąd (YLE): ${this.lastError.code}` +
+				` · e-paragon (YJR): ${this.delivered ? `#${this.delivered.no} doba ${this.delivered.day}` : 'brak'}${this.lagging ? ' (nowsze przesunięcie czeka na odczyt)' : ''}` +
 				(tx ? ` · OTWARTY PARAGON (${tx.items.length} poz., ${money(sumOf(tx.items.map((i) => i.value)))})` : ''),
 			vat: this.vat.map(vatLabel),
 			controls: ELZAB_CONTROLS,
@@ -617,6 +667,97 @@ export class Printer implements Device {
 		}
 	}
 
+	/**
+	 * E-paragon przy zamknięciu paragonu (s. 57–58, 86–88). Brak danych klienta, pola Z i pola Y = zwykły
+	 * paragon (`null`). Wszystkie rozstrzygnięcia poza dokumentem to „wybór”, w najgorszym dla sterownika
+	 * wariancie:
+	 * - to, które paragony Serwer Producenta przyjmuje, rozstrzyga serwer (s. 88): domyślnie przyjmuje wszystkie, także
+	 *   bez danych klienta (`edocServerAcceptsAll`), więc `YJR` przesuwa się i wtedy, gdy klient nie dostał żadnego
+	 *   dokumentu; po wyłączeniu przełącznika przesuwa go tylko paragon z danymi klienta (typy 1–6);
+	 * - `YJR` zmienia się po `edocYjrLagReads` odczytach, nie w chwili `LCL` — brak zmiany od razu niczego nie dowodzi;
+	 * - przy Z = 1 papier nie wychodzi nigdy, także gdy wysyłka się nie udała albo usługa jest wyłączona —
+	 *   dokument nie mówi, co drukarka robi wtedy z paragonem; sterownik ma sprawdzić `YSS` przed sprzedażą
+	 *   i `YJR` po niej, bo samo przyjęcie `LCL` niczego nie dowodzi;
+	 * - link z kodu QR powstaje przy włączonej usłudze niezależnie od dostępności serwera.
+	 */
+	private edocPlan(tx: Tx, number: number) {
+		const only = tx.edoc?.only ?? false;
+		const qr = tx.edoc?.qr ?? false;
+		const r = reach(this.faults);
+		const day = this.dailyReports.length + 1;
+		if (!only && !qr && !this.customer.size) {
+			// Zwykły paragon: nic na taśmie e-dokumentów, ale serwer może go przyjąć (s. 88) i przesunąć `YJR`.
+			if (this.faults.edocServerAcceptsAll && r === 'ok') this.markDelivered({ no: number, day });
+			return null;
+		}
+		const paper = !only;
+		const recipient = this.customer.size > 0;
+		const delivered = (recipient || this.faults.edocServerAcceptsAll) && r === 'ok';
+		const link = qr && paper && r !== 'serviceOff' ? `https://ereceipt.emulator.invalid/r/${day}-${number}` : null;
+		// Wiersz „Stan wysyłki” na taśmie jest krótki (lr obcina etykietę), powód idzie osobnym wierszem.
+		const reason = delivered
+			? recipient
+				? 'YJR zaktualizowany'
+				: 'YJR zaktualizowany bez danych klienta (serwer przyjmuje wszystkie paragony)'
+			: r === 'serviceOff'
+				? 'usługa wyłączona'
+				: r === 'serverDown'
+					? 'serwer nieosiągalny'
+					: r === 'badId'
+						? 'serwer odrzucił dane klienta'
+						: 'brak danych klienta';
+		const state = delivered ? 'WYSŁANY' : 'NIE WYSŁANY';
+		// wybór: napis i wartość w jednej linii; dokument mówi tylko, że wartość poprzedza stały napis (s. 42–43).
+		const printed = [
+			...[...this.customer.entries()].sort(([a], [b]) => a - b).flatMap(([type, d]) => (d.print ? [`${CUSTOMER_LABEL[type]} ${d.value}`] : [])),
+			...(link ? [center('[KOD QR]'), link] : [])
+		];
+		return { paper, delivered, state, reason, printed, link, day, reach: r };
+	}
+
+	/** Przesunięcie `YJR` (s. 88) widoczne od razu albo po `edocYjrLagReads` odczytach — poprzednie, jeszcze niewidoczne, ujawnia się najpierw. */
+	private markDelivered(ref: ReceiptRef) {
+		if (this.lagging) this.delivered = this.lagging.ref;
+		const reads = this.faults.edocYjrLagReads;
+		this.lagging = reads > 0 ? { ref, reads } : null;
+		if (!this.lagging) this.delivered = ref;
+	}
+
+	/** Stan `YJR` widoczny dla jednego odczytu. */
+	private readDelivered(): ReceiptRef | null {
+		if (this.lagging) {
+			if (this.lagging.reads > 0) this.lagging.reads--;
+			else {
+				this.delivered = this.lagging.ref;
+				this.lagging = null;
+			}
+		}
+		return this.delivered;
+	}
+
+	private edocRegister(plan: NonNullable<ReturnType<Printer['edocPlan']>>, number: number, body: string[]) {
+		if (plan.delivered) this.markDelivered({ no: number, day: plan.day });
+		if (plan.link) {
+			this.qrLinks.set(`${plan.day}/${number}`, plan.link);
+			this.lastQr = plan.link;
+		}
+		this.tape_.print(
+			number,
+			'edoc',
+			this.now(),
+			edocTapeLines({
+				protocol: 'ELZAB',
+				idLabel: 'Dane klienta (LCD)',
+				id: [...this.customer.entries()].map(([type, d]) => `${type}:${d.value}`).join(', ') || '(brak)',
+				ref: `#${number} doba ${plan.day}`,
+				paper: plan.paper,
+				state: plan.state,
+				extra: [`Powód: ${plan.reason}`],
+				body
+			})
+		);
+	}
+
 	commit(ctx: Ctx, total: number) {
 		const tx = this.tx!;
 		const groups = Array<number>(SLOTS).fill(0);
@@ -631,10 +772,8 @@ export class Printer implements Device {
 		const paid = tx.payments.size ? [...tx.payments.entries()].sort(([a], [b]) => a - b).map(([, p]) => p) : [{ kind: 1, name: 'GOTÓWKA', value: total }];
 		// online s. 1–2: typ formy płatności przed nazwą, nazwa w nawiasie tylko gdy inna niż typ.
 		const label = (p: Pay) => `${PAYMENT_KINDS[p.kind]}${p.name.toUpperCase() === PAYMENT_KINDS[p.kind] ? '' : ` (${p.name})`}`;
-		this.print(
-			'receipt',
-			'PARAGON FISKALNY',
-			[
+		const plan = this.edocPlan(tx, number);
+		const lines = [
 				...tx.items.flatMap((i) => this.itemText(i)),
 				DIVIDER,
 				...groups.flatMap((g, i) => (g ? [lr(saleLabel(this.vat, i, ''), money(g))] : [])),
@@ -646,11 +785,18 @@ export class Printer implements Device {
 				// wybór: wydruk reszty nie jest opisany — „RESZTA” z typem, gdy inny niż gotówka.
 				...[...tx.changes.values()].filter((p) => p.value).map((p) => lr(`RESZTA${p.kind === 1 ? '' : ` ${PAYMENT_KINDS[p.kind]}`}`, money(p.value))),
 				// wybór: miejsca NIP nabywcy na wydruku dokument nie podaje (LNP, s. 73) — pod płatnościami.
-				...(tx.nip.length ? [DIVIDER, lr('NIP NABYWCY', tx.nip[0]), ...tx.nip.slice(1)] : []),
-				...(this.faults.paperOutDuringPrint ? [center('WYDRUK PRZERWANY: BRAK PAPIERU')] : [])
-			],
-			`#${number} KASA 1`
-		);
+				...(tx.nip.length ? [DIVIDER, lr('NIP NABYWCY', tx.nip[0]), ...tx.nip.slice(1)] : [])
+		];
+		// Paragon tylko elektroniczny (Z = 1) nie wychodzi na papier — w pamięci drukarki i w licznikach jest tak samo.
+		if (!plan || plan.paper) {
+			this.print(
+				'receipt',
+				'PARAGON FISKALNY',
+				[...lines, ...(plan ? plan.printed : []), ...(this.faults.paperOutDuringPrint ? [center('WYDRUK PRZERWANY: BRAK PAPIERU')] : [])],
+				`#${number} KASA 1`
+			);
+		}
+		if (plan) this.edocRegister(plan, number, lines);
 		this.tx = null;
 		this.lastOk = true;
 		this.lastCancelled = false;
@@ -666,6 +812,16 @@ export class Printer implements Device {
 		}
 	}
 }
+
+/** Stałe napisy przed wartością danej klienta na wydruku (s. 42–43). */
+const CUSTOMER_LABEL: Record<number, string> = {
+	1: 'DANE KLIENTA TELEFON',
+	2: 'DANE KLIENTA EMAIL',
+	3: 'DANE KLIENTA KOD',
+	4: 'DANE KLIENTA KOD HUB',
+	5: 'DANE KLIENTA KOD SIECIOWY',
+	6: 'DANE KLIENTA INNE'
+};
 
 const CODE_PAGES_ELZAB: CodePage[] = ['cp1250', 'cp852', 'mazovia']; // <transmission_code_page> (s. 51)
 const CODE_PAGE_NAMES: Partial<Record<CodePage, string>> = { cp1250: 'CP1250', cp852: 'CP852', mazovia: 'MAZOVIA' };
@@ -722,13 +878,16 @@ const COMMANDS: Record<string, Run> = {
 		const code = this.tx ? 448 : this.faults.noPaper ? 710 : this.faults.mechanism ? 712 : this.vat.every((v) => v === INACTIVE) ? 412 : 0;
 		ctx.out.push(`B${code}`);
 	},
-	// s. 57: otwarcie paragonu. wybór: tylko tryb linia po linii; C = 1 (tryb blokowy) poza zakresem;
-	// Z i Y (s. 57, DF6 i ONLINE_ver_2) emulator traktuje jak pola nieznane.
+	// s. 57–58: otwarcie paragonu. wybór: tylko tryb linia po linii; C = 1 (tryb blokowy) poza zakresem.
+	// Z (tylko e-paragon, bez Z paragon powstaje elektronicznie i na papierze) i Y (druk kodu QR z linkiem)
+	// dotyczą ONLINE_ver_2 i nowszych — drukarki starsze traktują je jak pola nieznane (błąd 3).
 	LOR(ctx) {
-		const g = this.fields(ctx, 'C');
+		const g = this.fields(ctx, 'CZY');
 		if (g.has('C') && bit(g.need('C'), 'C')) throw new Fail(12, 'C');
+		const only = g.has('Z') && bit(g.need('Z'), 'Z');
+		const qr = g.has('Y') && bit(g.need('Y'), 'Y');
 		if (this.tx) throw new Fail(448);
-		this.tx = { items: [], payments: new Map(), changes: new Map(), nip: [] };
+		this.tx = { items: [], payments: new Map(), changes: new Map(), nip: [], ...(g.has('Z') || g.has('Y') ? { edoc: { only, qr } } : {}) };
 		this.lastOk = false;
 		this.lastCancelled = false;
 	},
@@ -819,6 +978,46 @@ const COMMANDS: Record<string, Run> = {
 		const extra = o.has('B') ? [text(o.need('B'), 1, LINE_MAX, o.at('B'))] : [];
 		if (!this.tx) throw new Fail(449);
 		this.tx.nip = [nip, ...extra];
+	},
+	// s. 86–87: dane klienta dla e-paragonu, jedna lub wiele w rozkazie; ponowny typ nadpisuje, pusta
+	// wartość kasuje. wybór: rozkaz jest niepodzielny (błąd dowolnej danej odrzuca całość), a każda
+	// dana wymaga wszystkich trzech pól A, B, C — dokument ich nie oznacza jako opcjonalnych.
+	LCD(ctx) {
+		const list = fieldParts(ctx);
+		if (!list.length) throw new Fail(2, 'A');
+		for (const f of list) if (f.desc !== 'A') throw new Fail(f.desc === '' ? 18 : 3, f.desc);
+		const parsed = list.map((f) => {
+			const d = new Group(parts(f.content, R), 'ABC', 'A');
+			const type = integer(d.need('A'), 1, 6, d.at('A'));
+			const value = text(d.need('B'), 0, type === 1 ? 20 : 200, d.at('B'));
+			return { type, value, print: bit(d.need('C'), d.at('C')) };
+		});
+		for (const x of parsed) {
+			if (x.value === '') this.customer.delete(x.type);
+			else this.customer.set(x.type, { value: x.value, print: x.print });
+		}
+	},
+	// s. 87: odczyt linku do e-paragonu — bez pól ostatni paragon, z polami A (numer) i B (doba).
+	// wybór: link istnieje tylko dla paragonu z wydrukowanym kodem QR (Y = 1 i papier); inaczej błąd 466
+	// (błędy s. 3: kod 466 opisuje brak ostatniego paragonu — dokument nie wskazuje kodu dla brakującego linku).
+	dER(ctx) {
+		const g = this.fields(ctx, 'AB');
+		if (g.has('A') !== g.has('B')) throw new Fail(2, g.has('A') ? 'B' : 'A');
+		const link = g.has('A') ? this.qrLinks.get(`${integer(g.need('B'), 1, 999_999_999, 'B')}/${integer(g.need('A'), 1, 999_999_999, 'A')}`) : this.lastQr;
+		if (!link) throw new Fail(466);
+		ctx.out.push(`A${link}`);
+	},
+	// s. 88: ostatni paragon przesłany do Serwera Producenta — zera, gdy nic nie przesłano.
+	// wybór: pole A bez wartości jest wymagane (dokument podaje je w rozkazie bez opisu wartości).
+	YJR(ctx) {
+		if (this.fields(ctx, 'A').need('A') !== '') throw new Fail(6, 'A');
+		const seen = this.readDelivered();
+		ctx.out.push(`AA${seen?.no ?? 0}${R}B${seen?.day ?? 0}`);
+	},
+	// s. 141: stan usługi — 1 e-paragon (0/1), 2 wydłużony kod QR (wybór: zawsze 0, nie jest emulowany).
+	YSS(ctx) {
+		const id = integer(this.fields(ctx, 'A').need('A'), 1, 2, 'A');
+		ctx.out.push(`A${id}`, `B${id === 1 ? 'eReceipt' : 'extendedQR'}`, `C${id === 1 && !this.faults.edocServiceOff ? 1 : 0}`);
 	},
 	// s. 80: wznowienie wydruku przerwanego brakiem papieru. wybór: bez papieru 710; bez przerwanego
 	// wydruku rozkaz niczego nie robi i nie zgłasza błędu.
@@ -1075,6 +1274,10 @@ const ELZAB_CONTROLS: Control[] = [
 			['replies', 'każda odpowiedź']
 		]
 	},
+	// ELZAB nie ma bufora zaległych e-dokumentów w protokole (s. 87–88), więc bez akcji „ponów wysyłkę”.
+	...EDOC_CONTROLS.filter((c) => c.key !== 'edocRetry'),
+	{ key: 'edocServerAcceptsAll', label: 'E-paragon (YJR): serwer przyjmuje wszystkie paragony, także bez danych klienta (s. 88 milczy — wariant gorszy)', type: 'checkbox', group: 'setting' },
+	{ key: 'edocYjrLagReads', label: 'E-paragon (YJR): tyle pierwszych odczytów po sprzedaży zwraca stary stan (s. 88 milczy; 0 = od razu)', type: 'number', group: 'setting', min: 0, max: 10, step: 1 },
 	{
 		key: 'codePage',
 		label: 'Strona kodowa transmisji (<transmission_code_page>, s. 51)',

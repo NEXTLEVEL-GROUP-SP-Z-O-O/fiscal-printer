@@ -36,9 +36,12 @@ export const DIVIDER = '- '.repeat(WIDTH / 2).trimEnd();
 export class Tape {
 	docs: TapeDoc[] = [];
 
-	print(seq: number, kind: string, now: Date, lines: string[]) {
-		this.docs.push({ seq, kind, at: fmtDateTime(now), lines });
+	/** Zwraca dokument na taśmie — wołający może go później uzupełnić (np. stan e-dokumentu). */
+	print(seq: number, kind: string, now: Date, lines: string[]): TapeDoc {
+		const doc: TapeDoc = { seq, kind, at: fmtDateTime(now), lines };
+		this.docs.push(doc);
 		if (this.docs.length > TAPE_CAP) this.docs.splice(0, this.docs.length - TAPE_CAP);
+		return doc;
 	}
 
 	clear() {

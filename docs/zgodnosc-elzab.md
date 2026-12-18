@@ -279,3 +279,39 @@ brak i `SER`, `A1`, `SAR C1 E` bez zmian, `A2` +0 lub +1. Reszta — „do spraw
 Nadal DOKUMENT MILCZY i nie da się tego rozstrzygnąć odczytem: numeracja `SER` przy anulowaniu
 i raporcie, znaczenie pustej odpowiedzi na `LCL`, zdarzenia po pobraniu pieniędzy. Sterownik
 odpowiada na nie wynikiem „do sprawdzenia ręcznie”, nigdy powtórką.
+
+## 9. E-paragon (eReceipt) — macierz funkcja → strona → stan symulatora
+
+Dopisane w zleceniu TO-2019. Źródło: `elzab-stx-drukarki.pdf` ed. 0.37 (własne opisy, bez cytatów); numery stron jak w §2.
+Wymaga drukarki ONLINE_ver_2 lub nowszej (oraz DF6/INFIS). Testy: `src/elzab/edoc.test.ts` (ramki bajt po bajcie), scenariusze wspólne S8
+(`src/core/scenarios.test.ts`), klient `src/elzab/reference-client.ts`. Kolumna „Status”: ZGODNE — dokument rozstrzyga, a symulator robi to samo;
+DOKUMENT MILCZY — wybór symulatora w wariancie najgorszym dla sterownika, sterownik nie może na tym polegać. Dwa rodzaje ustawień symulatora:
+**wybór domyślny = wariant gorszy** (`edocYjrLagReads` = 1, `edocServerAcceptsAll`, trwałość danych klienta po paragonie) oraz **awaria na przełączniku,
+domyślnie wyłączona** (`edocServiceOff`, `edocServerDown`, `edocBadId`) — S8 włącza je jawnie.
+
+| Funkcja | Rozkaz i pola | Strona | Symulator | Status |
+|---|---|---|---|---|
+| dane klienta dla e-paragonu | `LCD` + `A`(`A` typ 1–6 `B` wartość `C` bit druku), wiele w jednej ramce | 86–87, typy 42–43 | ZGODNE: typ 1–6 (inaczej 12), telefon ≤ 20 znaków, reszta ≤ 200 (inaczej 6), ponowny typ nadpisuje, pusta wartość kasuje | ZGODNE |
+| wymagane pola danej | `A`, `B`, `C` | 86 | wszystkie trzy wymagane (brak → 2), nieznane pole → 3 | DOKUMENT MILCZY (nie oznacza opcjonalnych) |
+| atomowość `LCD` z wieloma danymi | — | 86 | błąd jednej danej odrzuca całość | DOKUMENT MILCZY |
+| trwałość danych po paragonie | — | 86 | dane zostają po zamknięciu i anulowaniu, do skasowania pustą wartością | DOKUMENT MILCZY (wybrany wariant gorszy dla sterownika). **Wymóg twardy dla sterownika:** `LCD` kasujący wszystkie typy 1–6 przed każdą sprzedażą (także bez e-paragonu) i po anulowaniu; test S12 w `reference-client.test.ts` |
+| wydruk danych klienta | bit `C` = 1 | 42–43 | napis wg typu + wartość w jednej linii, na końcu paragonu | DOKUMENT MILCZY (miejsce i układ linii) |
+| paragon tylko elektroniczny | `LOR` + `Z`1 | 57–58 | papier nie wychodzi, numer i liczniki jak zwykle | ZGODNE (brak `Z` = papier i e-postać) |
+| kod QR z linkiem | `LOR` + `Y`1 | 57–58 | na papierze kod i link własnego kształtu | ZGODNE co do pola; format linku DOKUMENT MILCZY |
+| odczyt linku | `dER` bez pól lub `A` + `B` | 87 | link tylko dla paragonu z wydrukowanym kodem; inaczej błąd 466 | ZGODNE (warunek); kod błędu DOKUMENT MILCZY |
+| JWS paragonu | `dJR` | 87 | poza zakresem: błąd 1 | — nieobsługiwane |
+| status dostarczenia | `YJR` + `A` | 88 | `A<numer>` RS `B<doba>` ostatniego dostarczonego; zera przed pierwszym | ZGODNE (kształt) |
+| `YJR`: które paragony przyjmuje serwer | — | 88 (decyduje Serwer Producenta, np. tylko z NIP; anulowane nie aktualizują) | domyślnie wszystkie, także bez danych klienta (`edocServerAcceptsAll`); wyłączony = tylko z danymi klienta | DOKUMENT MILCZY (wariant gorszy: `YJR` nie dowodzi dostarczenia do klienta) |
+| `YJR`: kiedy się aktualizuje | — | 88 | domyślnie po pierwszym odczycie po sprzedaży (`edocYjrLagReads` = 1; 0 = natychmiast przy `LCL`) | DOKUMENT MILCZY (wariant gorszy: jeden odczyt bez zmiany nie dowodzi porażki) |
+| kod klienta MF (typ 3/4) | rozpoznawany po długości i sumie kontrolnej | 87 | brak walidacji, przyjmuje każdy tekst ≤ 200 znaków | DOKUMENT MILCZY (długość i algorytm sumy niepodane) |
+| stan usługi | `YSS` + `A` 1/2 | 141, typy 41 | 1 „eReceipt” 0/1, 2 „extendedQR” zawsze 0 | ZGODNE |
+| odczyt kodu QR po paragonie | `LQR` | 165 | poza zakresem: błąd 1 | — nieobsługiwane |
+| awaria: usługa wyłączona | przełącznik strony | — | `YSS` stan 0; `LCD`, `LOR` przyjęte; `LCL` OK, `YJR` bez zmian, przy `Z`1 bez papieru | DOKUMENT MILCZY |
+| awaria: serwer nieosiągalny / odrzuca dane | przełączniki strony | błędy s. 5 (11502, 721) | `LCL` OK, `YJR` bez zmian, przy `Z`1 bez papieru; kody 11502/721 nie są zwracane | DOKUMENT MILCZY |
+| zerwanie po zamknięciu paragonu | istniejąca awaria `dropAfterCommit` | — | e-dokument i paragon powstają raz; po powrocie `SER`, `RNR`, `YJR` mówią prawdę | — |
+| `Z`1 bez papieru w drukarce | — | online s. 1 | paragon nadal anulowany (710) | DOKUMENT MILCZY (brak wyjątku dla „tylko elektronicznie”) |
+
+Przełączniki scenariuszy `edocServerAcceptsAll` i `edocYjrLagReads` — tabela w [elzab.md](elzab.md) („Przełączniki scenariuszy ELZAB”).
+
+Nieobsługiwane w symulatorze (konfiguracja, nie sprzedaż): ustawienia generowania i druku linku QR w trybach tekstowym/graficznym
+(s. 43–44 pojęcia `<qr_code_with_link_to_eReceipt_*>`), konfiguracja serwerów i usług, `dJR`, `LQR`.

@@ -10,8 +10,9 @@ type Conn = { id: number; parser: RequestParser; chain: Promise<void>; closed: b
 
 export type Listener = Emulator & { printer: Printer };
 
-export function startNoviapi(opts: { host: string; port: number; printer?: Printer; server?: number }): Listener {
+export function startNoviapi(opts: { host: string; port: number; printer?: Printer; server?: number; timeScale?: number }): Listener {
 	const printer = opts.printer ?? new Printer(() => new Date(), { host: opts.host, port: 0 });
+	if (opts.timeScale !== undefined) printer.edocTimeScale = opts.timeScale;
 	let nextConn = 1;
 
 	const tcp = Bun.listen<Conn>({

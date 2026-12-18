@@ -23,12 +23,24 @@ export type Payment = { cash?: number; card?: number };
 
 export type Fault = 'noPaper' | 'dropAfterCommit' | 'delay';
 
+/** Awarie e-paragonu (src/core/edoc.ts): usługa wyłączona, serwer nieosiągalny, zły identyfikator klienta. */
+export type EdocFault = 'edocServiceOff' | 'edocServerDown' | 'edocBadId';
+
+/**
+ * Los e-dokumentu według odpowiedzi drukarki (nie stanu emulatora): `sent` — serwer przyjął,
+ * `pending` — drukarka trzyma w buforze do późniejszej wysyłki, `failed` — odrzucony albo wysyłka
+ * nieudana bez ponowień, `unknown` — drukarka nie podała stanu.
+ */
+export type Delivery = 'sent' | 'pending' | 'failed' | 'unknown';
+
+export type ESale = { res: Res; delivery: Delivery };
+
 /**
  * Nazwy scenariuszy, których protokół (albo emulator) nie ma — z numerem strony PDF albo
  * miejscem w dokumencie `.json`. `openTransaction`: protokół dokumentowy (paragon w całości,
  * bez otwartej transakcji w drukarce) — odmowa pozycji, anulowanie po pozycji, stan „w transakcji”.
  */
-export type Unsupported = Partial<Record<'discount' | 'card' | 'zeroDailyRepeat' | 'openTransaction', string>>;
+export type Unsupported = Partial<Record<'discount' | 'card' | 'zeroDailyRepeat' | 'openTransaction' | 'eDocument', string>>;
 
 /** Kody odmów protokołu dla scenariusza S6 i powtórzonego raportu zerowego (S3). */
 export type Codes = {
@@ -68,11 +80,30 @@ export interface ScenarioClient {
 	glued(): Promise<Res[]>;
 	/** Rozkaz bez skutków ubocznych (do pomiaru opóźnienia). */
 	ping(): Promise<Res>;
+	/**
+	 * Sprzedaż [MILK] jako e-paragon (S8): klient deklaruje identyfikator, drukuje i czyta los
+	 * e-dokumentu z odpowiedzi drukarki. `paperToo` — wariant „elektroniczny + papier”.
+	 * Brak metody = protokół nie ma e-paragonu (`unsupported.eDocument`).
+	 */
+	eSale?(total: number, paperToo: boolean): Promise<ESale>;
+	/** Los ostatniego e-dokumentu odczytany po ponownym połączeniu. */
+	eLookup?(): Promise<Delivery>;
+	/** Czy usługa e-paragonu jest włączona — z odpowiedzi drukarki. Brak = protokół nie ma odczytu stanu (NoviAPI). */
+	eServiceOn?(): Promise<boolean>;
 }
 
 export type Rig = {
 	client: ScenarioClient;
 	setFault(fault: Fault, on: boolean): void;
+	/** Awarie e-paragonu; brak pola = drukarka bez e-paragonu. */
+	setEdocFault?(fault: EdocFault, on: boolean): void;
+	/**
+	 * Ustawienia drukarki, których dokument nie podaje, a które zmieniają przebieg e-paragonu (nazwa → przestawienie na wariant inny niż
+	 * domyślny). S8 przechodzi dla konfiguracji domyślnej i dla każdej z tych. Brak pola = drukarka nie ma takiego ustawienia.
+	 */
+	edocConfigs?: Record<string, () => void>;
+	/** Wywołuje późniejszą wysyłkę odłożonych e-dokumentów; brak pola = protokół nie ma bufora zaległych (ELZAB). */
+	retryEdocs?(): void;
 	tape(): TapeDoc[];
 	totals(): Totals;
 	setVat(values: string[]): void;
@@ -85,6 +116,11 @@ export type Rig = {
 	 * online ELZAB) — z numerem strony PDF. Brak pola = paragon zostaje otwarty.
 	 */
 	noPaperCancels?: string;
+	/**
+	 * Dokument każe drukarce wydrukować paragon, gdy wysyłka e-dokumentu się nie uda (nawet przy sprzedaży „tylko elektronicznej”)
+	 * — z numerem strony PDF. Brak pola = protokół wybiera klient (NoviAPI, `print_send_mode`) albo dokument milczy (ELZAB).
+	 */
+	paperOnEdocFailure?: string;
 	stop(): void;
 };
 

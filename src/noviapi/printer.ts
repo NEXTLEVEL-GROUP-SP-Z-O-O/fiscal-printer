@@ -8,6 +8,7 @@
 // i ten sam tekst ma tabela błędów protokołu klasycznego Novitus (novitus-113-online.pdf,
 // s. 297–300). wybór: emulator bierze numery błędów wykonania z tej tabeli.
 import { createHmac, randomBytes } from 'node:crypto';
+import { EDOC_CONTROLS, EDOC_FAULT_TYPES, EDOC_SEND_TIMEOUT_S, NO_EDOC_FAULTS, edocFaultsOf, edocTapeLines, edocWaitSeconds, reach, type EdocFaults } from '../core/edoc.ts';
 import { Journal, type JournalEntry } from '../core/journal.ts';
 import { BANNER, DIVIDER, Tape, center, fmtDate, fmtDateTime, lr, money, pad2, type TapeDoc } from '../core/tape.ts';
 import {
@@ -55,7 +56,16 @@ export type Faults = {
 	queueDelete: 'unconfirmed' | 'unprocessed';
 	/** wybór: czy 409 kod 10 na POST raportu dobowego liczy też niepotwierdzone (STORED). */
 	dailyCountsStored: boolean;
-};
+	/**
+	 * wybór: ile sekund e-paragon czeka na wynik wysyłki (rozkaz w PENDING) przed wykonaniem; protokół klasyczny podaje limit do 30 s (odpowiedź `?EPAR`, s. 63–64).
+	 * Domyślnie 30 s dla serwera bez odpowiedzi, dla osiągalnego najwyżej `EDOC_REACHABLE_WAIT_S`, wyłączona usługa nie czeka (`edocWaitSeconds`).
+	 */
+	edocSendDelaySeconds: number;
+	/** wybór: drukarka odrzuca ID transakcji błędem 1521 (długość) albo 1523 (suma kontrolna) — dokument nie mówi, kiedy (tabela błędów, s. 300). */
+	edocIdError: 'off' | '1521' | '1523';
+	/** Protokół, gdy żądanie nie ma pola `protocol` („domyślny protokół z konfiguracji drukarki”, noviapi.json); wartości konfiguracji dokument nie podaje. */
+	edocDefaultProtocol: 'NOVITUS' | 'MF';
+} & EdocFaults;
 
 export const NO_FAULTS: Faults = {
 	noPaper: false,
@@ -69,7 +79,11 @@ export const NO_FAULTS: Faults = {
 	offline: false,
 	training: false,
 	queueDelete: 'unconfirmed',
-	dailyCountsStored: true
+	dailyCountsStored: true,
+	edocSendDelaySeconds: EDOC_SEND_TIMEOUT_S,
+	edocIdError: 'off',
+	edocDefaultProtocol: 'NOVITUS',
+	...NO_EDOC_FAULTS
 };
 
 /** Odpowiedź dla gniazda: HTTP, zerwanie bez odpowiedzi albo cisza. */
@@ -89,7 +103,16 @@ type Rec = {
 	jpkid?: number;
 	response?: unknown;
 	error?: ErrorBody;
+	/** `request.e_document` odpowiedzi GET (schemat `definitions-e_document_obj`). */
+	eDocument?: { status: EdocStatus; code: number };
 };
+
+/** Statusy e-dokumentu (`definitions-e_document_obj.status`). */
+export type EdocStatus = 'printed_and_invalid_kid' | 'not_printed_and_sent' | 'not_printed_and_added_to_db' | 'printed_and_sent' | 'printed_and_added_to_db' | 'printed';
+type PrintSendMode = 'print_no_send' | 'no_print_send_later' | 'print_send_later' | 'always_print_and_send_later';
+type EdocPlan = { status: EdocStatus; code: number; paper: boolean; queued: boolean };
+/** E-dokument odłożony „do późniejszego wysłania” (status `…added_to_db`) i jego wpis na taśmie. */
+type EdocItem = { jpkid: number; id: string; protocol: string; mode: PrintSendMode; status: EdocStatus; paper: boolean; queued: boolean; body: string[]; doc: TapeDoc | null };
 
 class Fail extends Error {
 	constructor(
@@ -115,9 +138,14 @@ const DEVICE_ERRORS: Record<number, string> = {
 	36: 'Już istnieje zapis o tej dacie (gdy totalizery są zerowe)',
 	1004: 'Nieprawidłowy rabat',
 	1005: 'Nieprawidłowe dane',
-	1037: 'Brak papieru'
+	1037: 'Brak papieru',
+	// novitus-113-online.pdf, tabela błędów (s. 299–300); 1504 i 1521–1523 dotyczą e-paragonu.
+	1504: 'Obsługa e-paragonu nie jest aktywna',
+	1521: 'Długość ID transakcji niepoprawna',
+	1522: 'ID transakcji nie jest liczbą',
+	1523: 'Błędna suma kontrolna ID transakcji'
 };
-export const E = { CHECKSUM: 2, PARAM: 4, DATE: 7, NAME: 16, QUANTITY: 17, VAT: 18, PRICE: 19, VALUE: 20, PAYMENT: 26, TOTAL: 27, ZERO_DAILY: 36, DISCOUNT: 1004, DATA: 1005, NO_PAPER: 1037 } as const;
+export const E = { CHECKSUM: 2, PARAM: 4, DATE: 7, NAME: 16, QUANTITY: 17, VAT: 18, PRICE: 19, VALUE: 20, PAYMENT: 26, TOTAL: 27, ZERO_DAILY: 36, DISCOUNT: 1004, DATA: 1005, NO_PAPER: 1037, EDOC_OFF: 1504, EDOC_ID_LENGTH: 1521, EDOC_NOT_NUMBER: 1522, EDOC_ID_CHECKSUM: 1523 } as const;
 /** wybór: kod 0 = „emulator tego nie umie” (prawdziwa drukarka zrobiłaby to albo odmówiła własnym kodem). */
 const NOT_EMULATED = 0;
 
@@ -209,7 +237,11 @@ export class Printer implements Device {
 	jpkid = 0;
 	startedAt = '';
 	sleep: (ms: number) => Promise<void> = (ms) => Bun.sleep(ms);
+	/** Skala czasu oczekiwania na wysyłkę e-dokumentu (`--time-scale`, testy); nie dotyczy pozostałych opóźnień awarii. */
+	edocTimeScale = 1;
 	private db = new Map<string, Rec>();
+	/** E-dokumenty z jednego żądania paragonu — także po skasowaniu rozkazu z bazy NoviAPI. */
+	edocs: EdocItem[] = [];
 	/** Token i pobrania liczone osobno dla każdego serwera („Dla każdego z POS”, „Ograniczenia”). */
 	private tokens = new Map<number, { value: string; exp: number }>();
 	private tokenGets = new Map<number, number[]>();
@@ -250,6 +282,7 @@ export class Printer implements Device {
 		this.printNo = 0;
 		this.jpkid = 0;
 		this.db.clear();
+		this.edocs = [];
 		this.tokens.clear();
 		this.tokenGets.clear();
 		this.config.clear();
@@ -284,7 +317,9 @@ export class Printer implements Device {
 		if (!['error', 'wait'].includes(next.noPaperMode)) throw new Error('Brak papieru: error albo wait.');
 		if (!['off', 'post', 'put', 'get'].includes(next.error500)) throw new Error('Błąd 500: off, post, put albo get.');
 		if (!['unconfirmed', 'unprocessed'].includes(next.queueDelete)) throw new Error('DELETE /queue: unconfirmed albo unprocessed.');
-		for (const key of ['printDelaySeconds', 'responseDelaySeconds'] as const) {
+		if (!['off', '1521', '1523'].includes(next.edocIdError)) throw new Error('Błąd ID e-paragonu: off, 1521 albo 1523.');
+		if (!['NOVITUS', 'MF'].includes(next.edocDefaultProtocol)) throw new Error('Domyślny protokół e-paragonu: NOVITUS albo MF.');
+		for (const key of ['printDelaySeconds', 'responseDelaySeconds', 'edocSendDelaySeconds'] as const) {
 			if (!(next[key] >= 0 && next[key] <= 120)) throw new Error('Opóźnienie: 0–120 s.');
 		}
 		this.faults = {
@@ -299,14 +334,18 @@ export class Printer implements Device {
 			offline: !!next.offline,
 			training: !!next.training,
 			queueDelete: next.queueDelete,
-			dailyCountsStored: !!next.dailyCountsStored
+			dailyCountsStored: !!next.dailyCountsStored,
+			edocSendDelaySeconds: next.edocSendDelaySeconds,
+			edocIdError: next.edocIdError,
+			edocDefaultProtocol: next.edocDefaultProtocol,
+			...edocFaultsOf(next)
 		};
 		this.log(0, 'info', `Awarie: ${JSON.stringify(this.faults)}`);
 		this.changed();
 	}
 
 	applySettings(body: Record<string, unknown>) {
-		const typed = pickTyped<Faults & { restart: boolean; expireToken: boolean; menuDailyReport: boolean; menuQueueReset: boolean }>(body, {
+		const typed = pickTyped<Faults & { restart: boolean; expireToken: boolean; menuDailyReport: boolean; menuQueueReset: boolean; edocRetry: boolean }>(body, {
 			noPaper: 'boolean',
 			noPaperMode: 'string',
 			printDelaySeconds: 'number',
@@ -319,12 +358,16 @@ export class Printer implements Device {
 			training: 'boolean',
 			queueDelete: 'string',
 			dailyCountsStored: 'boolean',
+			edocSendDelaySeconds: 'number',
+			edocIdError: 'string',
+			edocDefaultProtocol: 'string',
 			restart: 'boolean',
 			expireToken: 'boolean',
 			menuDailyReport: 'boolean',
-			menuQueueReset: 'boolean'
+			menuQueueReset: 'boolean',
+			...EDOC_FAULT_TYPES
 		});
-		const { restart, expireToken, menuDailyReport, menuQueueReset, ...faults } = typed;
+		const { restart, expireToken, menuDailyReport, menuQueueReset, edocRetry, ...faults } = typed;
 		this.setFaults(faults);
 		if (expireToken) {
 			for (const t of this.tokens.values()) t.exp = this.now().getTime() - 1000;
@@ -333,6 +376,31 @@ export class Printer implements Device {
 		if (restart) this.restart();
 		if (menuDailyReport) this.menuDailyReport();
 		if (menuQueueReset) this.menuQueueReset();
+		if (edocRetry) this.retryEdocuments();
+	}
+
+	/**
+	 * Wysyła odłożone e-dokumenty (`…added_to_db`), gdy serwer znów odpowiada. Dokument nie opisuje terminu
+	 * ani harmonogramu ponowień dla NoviAPI (tylko tryb działania w protokole klasycznym) — próbę uruchamia
+	 * strona albo test. Status w odpowiedzi GET rozkazu zostaje taki, jak w chwili wykonania. Zwraca liczbę
+	 * e-dokumentów, które zmieniły stan.
+	 */
+	retryEdocuments(): number {
+		const r = reach(this.faults);
+		let n = 0;
+		for (const item of this.edocs) {
+			if (!item.queued || r === 'serviceOff' || r === 'serverDown') continue;
+			item.queued = false;
+			// wybór: dokument nie mówi, co dzieje się z paragonem odłożonym bez papieru, gdy serwer później odrzuci ID. Emulator
+			// nie drukuje go wtedy (status `printed_and_invalid_kid` jest tylko etykietą wpisu na taśmie), a `status` rozkazu w odpowiedzi
+			// GET zostaje z chwili wykonania — sterownik nie ma skąd się dowiedzieć, że klient został bez paragonu.
+			if (r === 'badId') item.status = 'printed_and_invalid_kid';
+			if (item.doc) item.doc.lines = this.edocLines(item, r === 'badId' ? `ODRZUCONY PÓŹNIEJ — ZŁY IDENTYFIKATOR${item.paper ? '' : ' (papier nie wyszedł)'}` : 'WYSŁANY PÓŹNIEJ');
+			n++;
+		}
+		this.log(0, 'info', `E-dokumenty: ponowiono wysyłkę, zmienionych ${n}.`);
+		this.changed();
+		return n;
 	}
 
 	/**
@@ -370,11 +438,12 @@ export class Printer implements Device {
 			startedAt: this.startedAt,
 			counters:
 				`Paragony: ${this.receiptNo} · wydruki: ${this.printNo} · ostatni JPKID: ${this.jpkid} · raporty dobowe: ${this.dailyReports.length}` +
-				` · kolejka STORED ${count('STORED')} / QUEUED ${count('QUEUED')} / PENDING ${count('PENDING')} · token serwera 1: ${token}`,
+				` · kolejka STORED ${count('STORED')} / QUEUED ${count('QUEUED')} / PENDING ${count('PENDING')} · token serwera 1: ${token}` +
+				` · e-dokumenty: ${this.edocs.length}, odłożone do późniejszego wysłania ${this.edocs.filter((e) => e.queued).length}`,
 			vat: this.vat.map(vatLabel),
 			controls: NOVIAPI_CONTROLS,
-			values: { ...this.faults, restart: false, expireToken: false, menuDailyReport: false, menuQueueReset: false },
-			faultDefaults: { ...NO_FAULTS, restart: false, expireToken: false, menuDailyReport: false, menuQueueReset: false },
+			values: { ...this.faults, restart: false, expireToken: false, menuDailyReport: false, menuQueueReset: false, edocRetry: false },
+			faultDefaults: { ...NO_FAULTS, restart: false, expireToken: false, menuDailyReport: false, menuQueueReset: false, edocRetry: false },
 			resetHint:
 				'Reset = nowa drukarka: czyści bazę rozkazów NoviAPI, token, liczniki, raporty i taśmę; stawki A 23 / B 8 / C 5 / D 0 / G zw. Restart (zasilanie) jest w awariach: kasuje tylko token, baza rozkazów zostaje.',
 			keys: [],
@@ -622,6 +691,8 @@ export class Printer implements Device {
 		// definitions-request_obj (raport dobowy) nie ma pola `id`; pozostałe je mają.
 		if (r.kind !== 'daily_report') request.id = r.id;
 		if (r.jpkid !== undefined && (r.kind === 'receipt' || r.kind === 'daily_report')) request.jpkid = r.jpkid;
+		// definitions-e_document_obj: pole `e_document` jest w odpowiedzi tylko dla rozkazu, który zamawiał e-dokument (przy ERROR dokument milczy — wybór: brak pola).
+		if (r.eDocument && r.status === 'DONE') request.e_document = r.eDocument;
 		if (r.response !== undefined) request.response = r.response;
 		// get_definitions-request_obj-4 (status) nie ma pola `error`.
 		if (r.error && r.kind !== 'status') request.error = r.error;
@@ -661,6 +732,11 @@ export class Printer implements Device {
 				this.changed();
 				const prints = PRINTING.includes(rec.kind);
 				if (prints && this.faults.printDelaySeconds) await this.sleep(this.faults.printDelaySeconds * 1000);
+				// próba wysyłki e-dokumentu trwa (serwer odpowiada do 30 s, odpowiedź `?EPAR`, s. 63–64); usługa wyłączona kończy się od razu błędem 1504
+				if (rec.kind === 'receipt' && rec.body.receipt?.buyer?.e_document) {
+					const wait = edocWaitSeconds(this.faults.edocSendDelaySeconds, reach(this.faults)) * this.edocTimeScale;
+					if (wait) await this.sleep(wait * 1000);
+				}
 				while (prints && rec.status === 'PENDING' && this.faults.noPaper && this.faults.noPaperMode === 'wait') await this.waitChange(60_000);
 				if (rec.status !== 'PENDING' || !this.db.has(rec.id)) continue; // restart w trakcie
 				this.execute(rec);
@@ -766,7 +842,6 @@ export class Printer implements Device {
 	private receipt(rec: Rec) {
 		const r = rec.body.receipt;
 		const lines: Line[] = r.items.map((item: any) => this.article(item));
-		if (r.buyer?.e_document) throw new Fail(NOT_EMULATED, 'Emulator: eDokument nie jest emulowany');
 		const total = sumOf(lines.map((l) => l.value));
 		// summary.total: „Kontrolna wartość paragonu zawierająca wartość wszystkich pozycji”.
 		if (amount(r.summary.total) !== total) throw new Fail(E.TOTAL);
@@ -792,7 +867,9 @@ export class Printer implements Device {
 		if (change > sumOf(payments.filter((p) => p.cash).map((p) => p.value))) throw new Fail(E.PAYMENT);
 		if (r.summary.change !== undefined && amount(r.summary.change) !== change) throw new Fail(E.PAYMENT);
 		for (const l of lines) this.checkProduct(l.name, l.slot, false);
-		this.requirePaper();
+		const edoc = r.buyer?.e_document ? this.edocPlan(r.buyer.e_document) : null;
+		// e-dokument wysłany bez papieru (`not_printed_and_sent`) nie potrzebuje mechanizmu drukującego
+		if (!edoc || edoc.paper) this.requirePaper();
 
 		for (const l of lines) this.checkProduct(l.name, l.slot, true);
 		const tax = groups.map((g, i) => taxOf(g, this.vat[i]));
@@ -804,7 +881,7 @@ export class Printer implements Device {
 		const number = ++this.receiptNo;
 		rec.jpkid = ++this.jpkid;
 		const info = r.system_info ?? {};
-		this.print('receipt', 'PARAGON FISKALNY', [
+		const body = [
 			...(r.buyer?.nip ? [lr('NIP NABYWCY', r.buyer.nip)] : []),
 			...lines.flatMap((l) => [
 				lr(l.name, `${l.qty.text}${l.unit ? ` ${l.unit}` : ''} x${money(l.price)} ${money(l.gross)}${LETTERS[l.slot]}`),
@@ -823,7 +900,12 @@ export class Printer implements Device {
 			...this.printout(r.printout_lines ?? []),
 			...(info.system_number ? [lr('Nr sys.', info.system_number.value)] : []),
 			lr(`#${number} ${info.cashier_name ?? 'KASA'} ${info.cash_number ?? '1'}`, fmtDateTime(this.now()))
-		]);
+		];
+		if (!edoc || edoc.paper) this.print('receipt', 'PARAGON FISKALNY', body);
+		if (edoc) {
+			rec.eDocument = { status: edoc.status, code: edoc.code };
+			this.registerEdoc(rec.jpkid, r.buyer.e_document, edoc, edoc.paper ? [] : this.sheet('PARAGON FISKALNY', body, null));
+		}
 		if (r.device_control) this.log(0, 'info', `device_control: ${JSON.stringify(r.device_control)} — emulator tylko zapisuje.`);
 	}
 
@@ -1002,19 +1084,76 @@ export class Printer implements Device {
 		rec.response = { configuration: picked.map((key) => ({ key, value: this.config.get(key)! })) };
 	}
 
-	private print(kind: string, title: string, lines: string[]) {
-		const printNo = ++this.printNo;
-		const now = this.now();
-		this.tape_.print(printNo, kind, now, [
+	/** Treść wydruku: nagłówek, [lines], stopka z JPKID. [printNo] `null` — dokument bez papieru. */
+	private sheet(title: string, lines: string[], printNo: number | null): string[] {
+		return [
 			BANNER,
 			center('NoviAPI — EMULACJA'),
-			lr('NIP 0000000000', `nr wydr.:${printNo}`),
+			lr('NIP 0000000000', printNo === null ? 'bez wydruku' : `nr wydr.:${printNo}`),
 			center(title),
 			...lines,
-			lr(`JPKID ${this.jpkid}`, fmtDateTime(now)),
+			lr(`JPKID ${this.jpkid}`, fmtDateTime(this.now())),
 			center(`{PL} ${UNIQUE}`),
 			BANNER
-		]);
+		];
+	}
+
+	private print(kind: string, title: string, lines: string[]) {
+		const printNo = ++this.printNo;
+		this.tape_.print(printNo, kind, this.now(), this.sheet(title, lines, printNo));
+	}
+
+	// ─── E-dokument (buyer.e_document) ──────────────────────────────────────
+
+	/**
+	 * Wynik wysyłki e-dokumentu dla bieżących awarii. `print_send_mode` opisuje wprost schemat `e_document_obj`:
+	 * przy nieudanej wysyłce `print_no_send` drukuje i nie ponawia, `no_print_send_later` nie drukuje i wysyła
+	 * później, `print_send_later` drukuje i wysyła później, `always_print_and_send_later` drukuje zawsze. Dokument
+	 * nie mówi, który status odpowiada któremu trybowi ani co przy udanej wysyłce — emulator bierze zestaw
+	 * z `definitions-e_document_obj` i protokołu klasycznego (`@e`, tryb działania 0–3, novitus-113-online.pdf s. 59–61, 116):
+	 * udana wysyłka w trybach bez „always” = `not_printed_and_sent` (bez papieru), w „always” = `printed_and_sent`.
+	 * wybór: brak `print_send_mode` = `print_no_send` (dokument nie podaje wartości domyślnej); `code` 0 przy udanej
+	 * wysyłce (przykład `done`), 1 w pozostałych statusach (dokument nie podaje kodów); zły identyfikator →
+	 * `printed_and_invalid_kid` w każdym trybie (papier, bez wysyłki później).
+	 */
+	private edocPlan(ed: { transaction_id: string; protocol?: string; print_send_mode?: PrintSendMode }): EdocPlan {
+		const mode = ed.print_send_mode ?? 'print_no_send';
+		const outcome = reach(this.faults);
+		// PDF 1.13, `@e`: 1504 (obsługa e-paragonu wyłączona); wybór: żaden e-dokument ani paragon nie powstaje.
+		if (outcome === 'serviceOff') throw new Fail(E.EDOC_OFF);
+		// 1522 (ID transakcji nie jest liczbą) — wybór: dotyczy protokołu MF (kod klienta MF); brak pola `protocol` = protokół
+		// z konfiguracji drukarki (`edocDefaultProtocol`, noviapi.json). Ścisłej długości i sumy (1521, 1523) dokument nie podaje,
+		// więc emulator zgłasza je tylko na żądanie (`edocIdError`).
+		if (this.protocolOf(ed) === 'MF' && !/^\d+$/.test(ed.transaction_id)) throw new Fail(E.EDOC_NOT_NUMBER);
+		if (this.faults.edocIdError !== 'off') throw new Fail(this.faults.edocIdError === '1521' ? E.EDOC_ID_LENGTH : E.EDOC_ID_CHECKSUM);
+		if (outcome === 'ok') return mode === 'always_print_and_send_later' ? { status: 'printed_and_sent', code: 0, paper: true, queued: false } : { status: 'not_printed_and_sent', code: 0, paper: false, queued: false };
+		if (outcome === 'badId') return { status: 'printed_and_invalid_kid', code: 1, paper: true, queued: false };
+		if (mode === 'print_no_send') return { status: 'printed', code: 1, paper: true, queued: false };
+		if (mode === 'no_print_send_later') return { status: 'not_printed_and_added_to_db', code: 1, paper: false, queued: true };
+		return { status: 'printed_and_added_to_db', code: 1, paper: true, queued: true };
+	}
+
+	private protocolOf(ed: { protocol?: string }): string {
+		return ed.protocol ?? this.faults.edocDefaultProtocol;
+	}
+
+	private registerEdoc(jpkid: number, ed: { transaction_id: string; protocol?: string; print_send_mode?: PrintSendMode }, plan: EdocPlan, body: string[]) {
+		const item: EdocItem = { jpkid, id: ed.transaction_id, protocol: this.protocolOf(ed), mode: ed.print_send_mode ?? 'print_no_send', status: plan.status, paper: plan.paper, queued: plan.queued, body, doc: null };
+		item.doc = this.tape_.print(jpkid, 'edoc', this.now(), this.edocLines(item, plan.queued ? 'W BAZIE — WYSŁANY PÓŹNIEJ' : plan.status.endsWith('sent') ? 'WYSŁANY' : 'NIEWYSŁANY'));
+		this.edocs.push(item);
+	}
+
+	private edocLines(item: EdocItem, state: string): string[] {
+		return edocTapeLines({
+			protocol: `NoviAPI/${item.protocol}`,
+			idLabel: 'transaction_id',
+			id: item.id,
+			ref: `JPKID ${item.jpkid}`,
+			paper: item.paper,
+			state,
+			extra: [lr('print_send_mode', item.mode.slice(0, 22)), `status: ${item.status}`],
+			body: item.body
+		});
 	}
 }
 
@@ -1072,5 +1211,28 @@ const NOVIAPI_CONTROLS: Control[] = [
 	{ key: 'menuDailyReport', label: 'Raport dobowy z menu, wymuszony (kasuje niepotwierdzone)', type: 'checkbox', group: 'fault' },
 	{ key: 'menuQueueReset', label: 'Zeruj kolejkę NoviAPI z menu (kasuje każdy rozkaz)', type: 'checkbox', group: 'fault' },
 	{ key: 'expireToken', label: 'Unieważnij token teraz (termin minął)', type: 'checkbox', group: 'fault' },
-	{ key: 'restart', label: 'Restart drukarki (token pusty, baza rozkazów zostaje)', type: 'checkbox', group: 'fault' }
+	{ key: 'restart', label: 'Restart drukarki (token pusty, baza rozkazów zostaje)', type: 'checkbox', group: 'fault' },
+	...EDOC_CONTROLS,
+	{ key: 'edocSendDelaySeconds', label: 'E-paragon: oczekiwanie na wynik wysyłki — rozkaz w PENDING przez [s] (serwer bez odpowiedzi: tyle, domyślnie 30 s jak w protokole klasycznym; serwer osiągalny: najwyżej 2 s)', type: 'number', group: 'fault', min: 0, max: 120, step: 0.5 },
+	{
+		key: 'edocIdError',
+		label: 'E-paragon: drukarka odrzuca ID transakcji błędem (kiedy — dokument milczy)',
+		type: 'select',
+		group: 'fault',
+		options: [
+			['off', 'wyłączone'],
+			['1521', '1521 długość ID niepoprawna'],
+			['1523', '1523 błędna suma kontrolna ID']
+		]
+	},
+	{
+		key: 'edocDefaultProtocol',
+		label: 'E-paragon: protokół drukarki, gdy żądanie nie ma pola protocol (konfiguracja drukarki)',
+		type: 'select',
+		group: 'setting',
+		options: [
+			['NOVITUS', 'NOVITUS (ID: dowolne znaki)'],
+			['MF', 'MF (ID: same cyfry, inaczej 1522)']
+		]
+	}
 ];

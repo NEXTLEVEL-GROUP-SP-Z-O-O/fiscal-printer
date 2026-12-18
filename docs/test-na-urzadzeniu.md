@@ -80,6 +80,27 @@ informacja — opisz go dokładnie (zdjęcie wydruku, komunikat na ekranie, godz
       rosną o jeden; program pokazuje ten sam numer co wydruk.
 - [ ] Odczyt stawek w programie zgadza się z wydrukiem konfiguracji drukarki.
 
+## S8 — e-paragon (POSNET, NoviAPI, ELZAB; nie Thermal)
+
+Tylko drukarki z włączoną usługą e-paragonu i umową z operatorem; numery stron w `docs/zgodnosc-*.md`.
+
+- [ ] Sprzedaż z e-paragonem przy działającym serwerze. **Powinno:** dokument dotarł do klienta, program zapisał jego los
+      (wysłany / odłożony / nieudany) z odpowiedzi drukarki, a papier wyszedł tylko tam, gdzie program go zażądał albo drukarka drukuje przy awarii.
+- [ ] Odłącz sieć drukarki od serwera e-paragonów i powtórz. **Powinno:** program nie ogłasza sukcesu e-paragonu; klient ma papier albo program
+      pokazuje „do sprawdzenia ręcznie”. Zapisz, co faktycznie wyszło — to dane do uzupełnienia tabel „DOKUMENT MILCZY”.
+- [ ] Wyłącz usługę e-paragonu w drukarce i powtórz. **Powinno:** program wykrywa to przed sprzedażą (POSNET `eparagonstatusget`, ELZAB `YSS`)
+      albo odpowiedzią NoviAPI z błędem 1504. Sprawdź, czy sprzedaż „tylko elektroniczna” coś drukuje.
+- [ ] Zły identyfikator klienta (np. za krótki numer). **Powinno:** program widzi, że e-dokument nie dotarł.
+- [ ] ELZAB: po e-paragonie z e-mailem sprzedaj zwykły paragon bez e-paragonu. **Powinno:** na papierze nie ma e-maila poprzedniego klienta i nie
+      powstaje drugi e-dokument (sterownik kasuje dane klienta `LCD` przed każdą sprzedażą). Zapisz, po jakim czasie i ilu odczytach `YJR` wskazuje
+      nowy paragon, oraz czy `YJR` przesuwa się także przy paragonie bez danych klienta.
+- [ ] POSNET: zmierz, po ilu sekundach `trend` z IDZ odpowiada przy nieosiągalnym serwerze (limit `tt`), jaki błąd (4251–4254?) wraca i czy papier
+      wyszedł. Sprawdź też, w jakiej postaci drukarka zapisuje BOOL (`1`/`T`/`Y`) w odpowiedzi na `eparagonstatusget`.
+- [ ] NoviAPI: wyślij e-paragon bez pola `protocol` i zapisz, którego protokołu użyła drukarka; zmierz, kiedy wraca 1521 i 1523 oraz ile `PENDING`
+      trwa przy wolnym serwerze.
+- [ ] Zerwij połączenie tuż po zatwierdzeniu paragonu z e-dokumentem. **Powinno:** po ponownym połączeniu program odczytuje los e-dokumentu
+      i nie wystawia drugiego paragonu.
+
 ## Po teście
 
 - [ ] Raport dobowy na koniec dnia.

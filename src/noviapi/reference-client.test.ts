@@ -32,6 +32,7 @@ const today = () => {
 
 function rig(opts: ClientOptions = {}) {
 	const printer = new Printer();
+	printer.edocTimeScale = 0.01; // e-paragon: domyślne do 30 s oczekiwania skrócone 100×, stany bez zmian
 	const pos1 = startNoviapi({ host: '127.0.0.1', port: 0, printer });
 	const pos2 = startNoviapi({ host: '127.0.0.1', port: 0, printer, server: 2 });
 	const store = new MemoryStore();
@@ -476,5 +477,126 @@ describe('raport miesięczny przez direct_io (#o)', () => {
 		expect(await r.client.monthlyReport(now.getFullYear(), now.getMonth() + 1)).toEqual({ result: 'accepted' });
 		const out = await r.client.monthlyReport(now.getFullYear() - 1, 1);
 		expect(out.result).toBe('manual');
+	});
+});
+
+describe('e-paragon (buyer.e_document) — klient referencyjny', () => {
+	const E = (extra: object = {}): Receipt => ({ ...RECEIPT, eDocument: { transactionId: 'klient-42', ...extra } });
+	const paperReceipts = (r: ReturnType<typeof rig>) => r.receipts();
+
+	test('treść POST: buyer.e_document obok buyer.nip, domyślny tryb print_no_send, schemat z dokumentu', () => {
+		const body = receiptBody(E({ protocol: 'NOVITUS' }), DEFAULT_RATES);
+		if (!('body' in body)) throw new Error(body.reason);
+		const json = JSON.parse(body.body);
+		expect(json.receipt.buyer).toEqual({ nip: '5260250995', e_document: { transaction_id: 'klient-42', print_send_mode: 'print_no_send', protocol: 'NOVITUS' } });
+		expect(validate(RECEIPT_SCHEMA, json)).toEqual([]);
+	});
+
+	test('własna walidacja: id 1–100 znaków, MF tylko cyfry, nieznany tryb', () => {
+		const reason = (r: Receipt) => ('reason' in receiptBody(r, DEFAULT_RATES) ? (receiptBody(r, DEFAULT_RATES) as { reason: string }).reason : '');
+		expect(reason(E({ transactionId: '' }))).toContain('1–100');
+		expect(reason({ ...RECEIPT, eDocument: { transactionId: 'x'.repeat(101) } })).toContain('1–100');
+		expect(reason({ ...RECEIPT, eDocument: { transactionId: 'x'.repeat(100) } })).toBe('');
+		expect(reason({ ...RECEIPT, eDocument: { transactionId: 'abc', protocol: 'MF' } })).toContain('MF');
+		expect(reason({ ...RECEIPT, eDocument: { transactionId: '123', protocol: 'MF' } })).toBe('');
+		expect(reason({ ...RECEIPT, eDocument: { transactionId: 'a', mode: 'nigdy' as never } })).toContain('tryb');
+	});
+
+	test('serwer działa: not_printed_and_sent → wyszedł jako e-paragon, bez papieru', async () => {
+		using r = rig();
+		expect((await r.client.check('s1', E())).ok).toBe(true);
+		const out = await r.client.print('s1');
+		expect(out).toEqual({ result: 'printed', jpkid: 1, eDocument: { status: 'not_printed_and_sent', paper: false, delivery: 'sent' } });
+		expect(paperReceipts(r)).toBe(0);
+	});
+
+	// Konfiguracja drukarki (`edocDefaultProtocol`) nie jest odczytywalna dla sterownika, więc klient przechodzi dla obu wartości: protokół idzie jawnie.
+	for (const config of ['NOVITUS', 'MF'] as const) {
+		test(`protokół jest wysyłany zawsze (domyślnie NOVITUS), drukarka skonfigurowana na ${config}: ID z liter nie dostaje błędu 1522`, async () => {
+			using r = rig();
+			r.printer.setFaults({ edocDefaultProtocol: config });
+			expect(JSON.parse(receiptBody(E(), DEFAULT_RATES).body!).receipt.buyer.e_document.protocol).toBe('NOVITUS');
+			await r.client.check('s1', E());
+			const out = await r.client.print('s1');
+			expect(out.result).toBe('printed');
+			expect(r.printer.edocs[0].protocol).toBe('NOVITUS');
+		});
+
+		test(`protokół MF wybrany przez sterownik: ID z cyfr przechodzi przy drukarce skonfigurowanej na ${config}`, async () => {
+			using r = rig();
+			r.printer.setFaults({ edocDefaultProtocol: config });
+			await r.client.check('s1', E({ transactionId: '12345678', protocol: 'MF' }));
+			const out = await r.client.print('s1');
+			expect(out.result).toBe('printed');
+			expect(r.printer.edocs[0].protocol).toBe('MF');
+		});
+	}
+
+	test('serwer nieosiągalny, tryb domyślny: papier wyszedł, e-dokument nie (delivery none) — jeden paragon', async () => {
+		using r = rig();
+		r.printer.setFaults({ edocServerDown: true });
+		await r.client.check('s1', E());
+		const out = await r.client.print('s1');
+		expect(out).toEqual({ result: 'printed', jpkid: 1, eDocument: { status: 'printed', paper: true, delivery: 'none' } });
+		expect(paperReceipts(r)).toBe(1);
+	});
+
+	test('zły identyfikator: papier i status printed_and_invalid_kid, delivery none — sterownik widzi, że klient nie dostał e-paragonu', async () => {
+		using r = rig();
+		r.printer.setFaults({ edocBadId: true });
+		await r.client.check('s1', E());
+		const out = await r.client.print('s1');
+		expect(out.result === 'printed' && out.eDocument).toEqual({ status: 'printed_and_invalid_kid', paper: true, delivery: 'none' });
+		expect(paperReceipts(r)).toBe(1);
+	});
+
+	test('no_print_send_later + serwer nieosiągalny: wolno przyjąć „queued” tylko przy świadomie wybranym trybie', async () => {
+		using r = rig();
+		r.printer.setFaults({ edocServerDown: true });
+		await r.client.check('s1', E({ mode: 'no_print_send_later' }));
+		const out = await r.client.print('s1');
+		expect(out).toEqual({ result: 'printed', jpkid: 1, eDocument: { status: 'not_printed_and_added_to_db', paper: false, delivery: 'queued' } });
+		expect(paperReceipts(r)).toBe(0);
+	});
+
+	test('usługa wyłączona (ERROR 1504): nie wyszedł, totalizery bez zmian, nic na taśmie', async () => {
+		using r = rig();
+		r.printer.setFaults({ edocServiceOff: true });
+		await r.client.check('s1', E());
+		const out = await r.client.print('s1');
+		expect(out.result).toBe('not_printed');
+		expect(out.result === 'not_printed' && out.reason).toContain('1504');
+		expect(r.printer.tape).toHaveLength(0);
+	});
+
+	test('zerwanie po PUT: klient odczytuje wynik po ponownym połączeniu — wyszedł jako e-paragon, drugiego paragonu nie ma', async () => {
+		using r = rig();
+		r.printer.setFaults({ dropAfterPut: true });
+		await r.client.check('s1', E());
+		const out = await r.client.print('s1');
+		expect(out).toEqual({ result: 'printed', jpkid: 1, eDocument: { status: 'not_printed_and_sent', paper: false, delivery: 'sent' } });
+		expect(r.printer.totals.receipts).toBe(1);
+		expect(await r.store.list()).toEqual([]);
+	});
+
+	test('sprzeczność z trybem albo brak e_document w odpowiedzi → ręcznie', async () => {
+		for (const [mutate, mode, expected] of [
+			[(j: any) => (j.request.e_document = { code: 0, status: 'not_printed_and_sent' }), 'always_print_and_send_later', 'przy trybie always_print_and_send_later'],
+			[(j: any) => (j.request.e_document = { code: 1, status: 'not_printed_and_added_to_db' }), 'print_no_send', 'klient bez dokumentu'],
+			[(j: any) => delete j.request.e_document, 'print_no_send', 'nie wrócił'],
+			[(j: any) => (j.request.e_document = { code: 0, status: 'cos_nowego' }), 'print_no_send', 'cos_nowego']
+		] as const) {
+			using r = rig();
+			const real = http('127.0.0.1', r.port);
+			const client = r.make(async (m, p, o) => {
+				const res = await real(m, p, o);
+				if (m === 'GET' && p.startsWith('/api/v1/receipt/') && res?.json?.request?.status === 'DONE') mutate(res.json);
+				return res;
+			});
+			await client.check('s1', E({ mode }));
+			const out = await client.print('s1');
+			expect(out.result).toBe('manual');
+			expect(out.result === 'manual' && out.reason).toContain(expected);
+		}
 	});
 });

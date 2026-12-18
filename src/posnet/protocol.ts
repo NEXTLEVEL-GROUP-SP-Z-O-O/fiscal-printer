@@ -286,6 +286,13 @@ export class FieldError extends Error {
 	}
 }
 
+/** Odmowa rozkazu numerem błędu z tabeli „Błędy poleceń” (s. 441–450): odpowiedź `id TAB ?nnnn`. */
+export class Refuse extends Error {
+	constructor(public code: number) {
+		super(`refused ${code}`);
+	}
+}
+
 /** Num. (s. 14): dziesiętny, separator `.` lub `,`. */
 export function parseNum(text: string, fd: string): number {
 	if (!/^-?\d+([.,]\d+)?$/.test(text)) throw new FieldError(PROTO.DATA_CONVERSION, fd);

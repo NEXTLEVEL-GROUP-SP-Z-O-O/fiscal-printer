@@ -28,7 +28,7 @@ Miejsca oznaczone w emulatorze „wybór” nie są gwarancją zachowania prawdz
 | odświeżenie | `PATCH /api/v1/token`, ostatni token (może być po terminie), ciało puste | 200 nowy token; nie liczy się do limitu (domyślnie 10/h) | 401 | `RefreshToken` |
 | paragon | `POST /api/v1/receipt` `{receipt:{items, payments, summary:{total, pay_in}, buyer?:{nip}}}` | 201 `{request:{id, status:"STORED"}}` | 400 kod 7/8, 401, 409 kod 11, 500, 507 kod 14 | schemat `post` |
 | potwierdzenie | `PUT /api/v1/receipt/{id}` | 200 `CONFIRMED` | 401, 403 kod 6 (**token skasowany**), 404, 409 kod 11 + `daily_report_id`, 500 | `PutReceipt` |
-| stan | `GET /api/v1/receipt/{id}?timeout=ms` | 200 `{device:{status, error?}, request:{status, id?, jpkid?, e_document?, error?}}` | 401, 404, 500 | `get-2` |
+| stan | `GET /api/v1/receipt/{id}?timeout=ms` | 200 `{device:{status, error?}, request:{status, id?, jpkid?, e_document?, error?}}` (`e_document` tylko przy DONE paragonu z `buyer.e_document`, patrz „E-dokument”) | 401, 404, 500 | `get-2` |
 | usunięcie | `DELETE /api/v1/receipt/{id}` — tylko STORED/QUEUED | 200 `DELETED` | 400 kod 9, 404 | `DeleteReceipt` |
 | odczyt stanu | `POST /api/v1/status` `{status:{type:"device"}}` → PUT → GET | `request.response.status.device`: `tax_rates`, `totals`, `name` | jak paragon | `post-8`, `get-7` |
 | tryb fiskalny | `POST /api/v1/direct_io` z `nov_cmd.base64` = `G1AyMyNzG1w=` (`ESC P 23#s ESC \`, s. 13) | `packet.value` = `ESC P 2#X <błąd>;<fiskalizacja>;…<suma> ESC \` (s. 14–15; 0 szkoleniowy, 1 fiskalny — s. 19) | jak paragon | `post-9`, `packet_obj`, przykład `novitus_response` |
@@ -79,8 +79,9 @@ sprzedaż w tym czasie: odmowa w `check`, po płatności wynik „ręcznie”, n
 
 | Sytuacja | Sterownik | Wynik |
 |---|---|---|
-| GET: DONE (bez `e_document` albo `printed…`) | zapisz `jpkid` | **wyszedł** — jedyny sukces |
-| GET: DONE z `e_document` `not_printed…` | — | ręcznie (sterownik eDokumentu nie wysyła) |
+| GET: DONE (bez `e_document` albo `printed…`) | zapisz `jpkid` | **wyszedł** — sukces papierowy |
+| GET: DONE z `e_document` `not_printed…`, a sterownik **nie** żądał e-dokumentu | — | ręcznie (odpowiedź niezgodna z żądaniem; S15) |
+| GET: DONE, sterownik żądał `buyer.e_document` | status z `e_document` → tabela „E-dokument” niżej | wyszedł z `eDocument {status, paper, delivery}` albo ręcznie |
 | GET: ERROR | `status device`: totalizery = `before` | nie wyszedł; inne albo brak odczytu → ręcznie |
 | GET: UNKNOWN | — | ręcznie, bez powtórki (np. restart w PENDING) |
 | GET: 404 po PUT, który mógł dojść | — | ręcznie (zerowanie kolejki, `DELETE /queue` innego POS) |
@@ -137,5 +138,88 @@ dobowy z menu (kasuje STORED) i zerowanie kolejki z menu (kasuje wszystko). Drug
 limit, wspólna kolejka); z linii poleceń niedostępny. `bun test` porównuje schematy żądań emulatora
 z `specs/noviapi.json` i każdą odpowiedź ze schematem odpowiedzi (bez pliku — jawny skip).
 `reference-client.test.ts` przechodzi scenariusze S1–S15 audytu przez prawdziwe gniazdo.
-Nieemulowane: faktura, wydruk niefiskalny, EFT, grafika, tryb blokady, eDokument, zaliczki, kaucje,
+Nieemulowane: faktura, wydruk niefiskalny, EFT, grafika, tryb blokady, zaliczki, kaucje,
 waluty, XML w `direct_io`, inne pakiety `#s` niż `23#s`.
+
+## E-dokument (`buyer.e_document`) — noviapi.json: `e_document_obj`, `definitions-e_document_obj`, przykłady `e_receipt` i `done`
+
+Emulacja: `src/noviapi/printer.ts` (`edocPlan`, `registerEdoc`), testy `src/noviapi/edoc.test.ts`, klient `src/noviapi/reference-client.ts`
+(`Receipt.eDocument`). Dokument opisuje tylko pola żądania (`transaction_id` 1–100 znaków, `protocol` `NOVITUS`/`MF`, `print_send_mode`)
+oraz listę statusów w odpowiedzi (`request.e_document {code, status}`); jedyny przykład wyniku to `code 0`, `not_printed_and_sent`.
+Wszystko ponad to jest wyborem emulatora (tabela niżej) — sterownik nie może na tym polegać.
+
+### Tryby i statusy emulatora (dla żądania z `buyer.e_document`)
+
+| Warunek | `print_no_send` | `no_print_send_later` | `print_send_later` | `always_print_and_send_later` |
+|---|---|---|---|---|
+| serwer osiągalny, identyfikator dobry | `not_printed_and_sent`, code 0, bez papieru | j.w. | j.w. | `printed_and_sent`, code 0, papier |
+| serwer nieosiągalny | `printed`, code 1, papier, bez kolejki | `not_printed_and_added_to_db`, code 1, bez papieru, kolejka | `printed_and_added_to_db`, code 1, papier, kolejka | j.w. |
+| serwer odrzuca identyfikator | `printed_and_invalid_kid`, code 1, papier | j.w. | j.w. | j.w. |
+| usługa wyłączona | ERROR 1504, nic się nie drukuje, licznik i `jpkid` bez zmian | j.w. | j.w. | j.w. |
+
+- Brak `print_send_mode` = `print_no_send`. Brak `protocol` = protokół z konfiguracji drukarki (tak mówi opis pola) — emulator ma go jako
+  ustawienie `edocDefaultProtocol` (domyślnie `NOVITUS`; wartości konfiguracji dokument nie podaje). Przy efektywnym protokole `MF`
+  identyfikator nie będący liczbą → ERROR 1522.
+- Rozkaz z e-dokumentem zawsze tworzy dokument fiskalny (licznik, `jpkid`) — jedno `POST`/`PUT`, jeden paragon, niezależnie od
+  tego, czy papier wyszedł. Brak papieru w drukarce blokuje tylko warianty, które drukują (ERROR 1037, nic nie powstaje); udany
+  e-dokument bez papieru przechodzi.
+- `GET` zwraca `e_document` tylko przy DONE; zerwanie po `PUT` nie zgubi wyniku — odczyt po ponownym połączeniu zwraca ten sam
+  status. Późniejsza wysyłka z kolejki (przełącznik strony „ponów teraz”, `Printer.retryEdocuments()`) zmienia wpis na taśmie, a **nie**
+  status zwrócony wcześniej przez `GET` (dokument nie mówi, że status się odświeża).
+- Odpowiedzi przechodzą schemat `get-2` z dokumentu (test z `specs/noviapi.json`, bez pliku — jawny skip).
+
+### Przełączniki scenariuszy NoviAPI (strona drukarki; z kodu `printer.setFaults({...})`)
+
+| Nazwa | Wartości | Domyślnie | Skutek |
+|---|---|---|---|
+| `edocDefaultProtocol` | `NOVITUS` / `MF` (ustawienie drukarki, „Wyłącz awarie” go nie zmienia) | `NOVITUS` | protokół, gdy żądanie nie ma pola `protocol`; przy `MF` ID nie będące liczbą → ERROR 1522. To konfiguracja drukarki, nie wybór emulatora: sterownik i S8 muszą przechodzić dla obu wartości |
+| `edocIdError` | `off` / `1521` / `1523` | `off` (awaria wyłączona) | rozkaz z e-dokumentem kończy się ERROR 1521 (długość ID niepoprawna) albo 1523 (suma kontrolna ID); nic się nie drukuje. Kiedy prawdziwa drukarka je zgłasza — dokument milczy (kody są tylko w tabeli błędów protokołu klasycznego, s. 300, i w przykładzie `error` w `noviapi.json`) |
+| `edocSendDelaySeconds` | liczba 0–120 | **30** (wariant gorszy) | rozkaz z e-dokumentem czeka na wynik wysyłki w `PENDING`: przy serwerze bez odpowiedzi tyle sekund, przy serwerze osiągalnym (dobry albo odrzucający ID) najwyżej 2 s (wybór), zwykły paragon nie czeka, usługa wyłączona — 1504 od razu. W protokole klasycznym serwer odpowiada do 30 s (`@EPAR`, s. 61–62). Skrócenie na potrzeby testów: `--time-scale` w `src/main.ts`, `startNoviapi({ timeScale })`, `Printer.edocTimeScale` (mnoży czas oczekiwania, stany bez zmian) |
+| `edocServiceOff`, `edocServerDown`, `edocBadId` | tak / nie | nie | awarie wspólne z POSNET i ELZAB |
+
+### Sterownik (klient referencyjny)
+
+`Receipt.eDocument = { transactionId, mode?, protocol? }`. **Wybór protokołu jest jawny:** klient wysyła `protocol` ZAWSZE (domyślnie `NOVITUS`) —
+bez pola drukarka użyłaby swojej konfiguracji (wybór projektu: jawne pole zamiast odczytu `?EPAR` przez `direct_io`); przy `MF` identyfikator musi być liczbą.
+**Wymóg dla sterownika Front Desku:** `protocol` w każdym e-paragonie, jawnie. Dokument odsyła brak pola do konfiguracji drukarki (`MF` albo `NOVITUS`)
+i jej nie opisuje; przy MF żądanie bez pola z identyfikatorem z liter dostaje ERROR 1522 (paragon nie powstaje). Konfigurację dałoby się odczytać (`?EPAR` przez `direct_io`, pole „Protokół”, s. 63–64 — niesprawdzone na urządzeniu), ale mogłaby się
+zmienić między odczytem a sprzedażą, więc sterownik jej nie czyta i nie zakłada żadnej — klient referencyjny i S8 przechodzą dla `edocDefaultProtocol` NOVITUS i MF dzięki jawnemu polu. Domyślny tryb `print_no_send` — jedyny, w którym przy awarii serwera
+klient dostaje papier i niczego nie czeka w kolejce. Wyniki (`Outcome.eDocument`): `sent` (e-dokument przyjęty), `queued`
+(drukarka wyśle później — tylko przy świadomie wybranym `no_print_send_later` jest „wyszedł”, inaczej „ręcznie”), `none` (nie wysłany
+i nie będzie; papier jest). Brak `e_document` w odpowiedzi na żądanie z e-dokumentem, nieznany status albo sprzeczność z trybem
+(brak papieru przy `always_print_and_send_later`) → „ręcznie”. Usługa wyłączona nie ma odczytu stanu w NoviAPI — o 1504 sterownik
+dowiaduje się z `ERROR` rozkazu (totalizery bez zmian → „nie wyszedł”).
+
+### Nieemulowane
+
+Konfiguracja usługi e-paragonu w drukarce (serwery, harmonogram, grafika) — poza zakresem; protokół `MF` ogranicza się do kontroli
+„same cyfry” identyfikatora. Długość i suma kontrolna ID (1521, 1523) tylko na przełączniku `edocIdError`.
+
+### Niejednoznaczności NoviAPI istotne dla sterownika
+
+1. Dokument nie mówi, czy e-paragon wymaga wcześniejszej konfiguracji usługi ani umowy z operatorem — emulator zakłada, że usługa
+   jest włączona (przełącznik „usługa wyłączona” = 1504, numer z tabeli błędów protokołu klasycznego novitus-113-online.pdf s. 299–300).
+2. `transaction_id`: 1–100 znaków w schematach `receipt` i `invoice`, ale 16 w schemacie wydruku (`post-3`) — przy paragonie emulator
+   stosuje 100; przykład z dokumentu ma identyfikator ze spacjami, więc kształt (cyfry) wymusza tylko `protocol: MF` (błąd 1522 z tabeli klasycznej).
+3. Kody `code` poza `0` (u emulatora `1` dla awarii) i statusy poza `not_printed_and_sent` nie mają przykładu w dokumencie; mapowanie
+   trybów na statusy to wybór (tabela wyżej). Szczególnie: czy `always_print_and_send_later` kończy się `printed_and_sent`, czy
+   statusem „odłożone” przy sukcesie.
+4. Co drukarka robi z paragonem bez identyfikatora: dokument milczy (pole `transaction_id` jest wymagane w schemacie) — brak = 400 z walidacji.
+5. Czy `GET` odświeża `e_document` po późniejszej wysyłce — dokument milczy, emulator nie odświeża (wariant gorszy dla sterownika).
+6. „Tylko elektroniczny” przy nieosiągalnym serwerze: dopiero `no_print_send_later` daje brak papieru z kolejką; inne tryby drukują.
+7. Domyślny protokół drukarki (brak pola `protocol`): dokument odsyła do konfiguracji drukarki, której nie opisuje — **sterownik MUSI wysyłać pole zawsze**
+   (decyzja projektu, nie wymóg dokumentu: odczyt `?EPAR` przez `direct_io` istnieje, s. 63–64, ale nie chroni przed zmianą konfiguracji); testy chodzą dla obu wartości ustawienia.
+8. Błąd 1521 (długość ID): przykład w `noviapi.json` i tabela klasyczna go znają, ale nie podają, kiedy (jaka długość jest poprawna dla `MF`, a jaka
+   dla `NOVITUS`); emulator zgłasza go tylko na przełączniku `edocIdError` (razem z 1523).
+9. Czas oczekiwania na serwer: odpowiedź `?EPAR` (s. 63–64) podaje maksimum 30 s (programowanie `@EPAR`, s. 62, maksimum nie podaje), NoviAPI nie podaje czasu — `GET` może zwracać `PENDING` dłużej niż przy
+   zwykłym paragonie; emulator domyślnie czeka (`edocSendDelaySeconds` = 30 s przy serwerze bez odpowiedzi, do 2 s przy osiągalnym — wybór); sterownik nie może uznać `PENDING` za porażkę po zwykłym limicie wydruku.
+10. Paragon odłożony bez papieru (`no_print_send_later`), który serwer później odrzuci przez błędne ID: dokument nie mówi, czy drukarka wtedy drukuje.
+    Emulator nie drukuje (wpis na taśmie dostaje etykietę `printed_and_invalid_kid` i dopisek „papier nie wyszedł”), a `status` zwrócony przez `GET`
+    zostaje z chwili wykonania — sterownik nie ma jak się dowiedzieć, że klient został bez paragonu (wariant najgorszy).
+
+### E-mail i link (ustalenia audytu TO-2019)
+
+- **E-mail jako odbiorca:** z dokumentu nie wynika. `transaction_id` (1–100 znaków) identyfikuje klienta, `protocol` wybiera serwer Novitus albo
+  HUB MF. W klasycznym `@e` (s. 116) identyfikator to litery i cyfry — e-mail (`@`, `.`) nie jest tym objęty; przy `MF` same cyfry.
+- **Link:** w odpowiedzi jest tylko `jpkid` i `request.e_document {code, status}` — linku brak. Jedyna droga do treści e-paragonu (JWS albo PNG
+  w base64 po JPKID, `!e`, s. 63–64) to `direct_io` z pakietem klasycznym; symulator jej nie emuluje.

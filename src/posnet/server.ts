@@ -8,9 +8,10 @@ type Conn = { id: number; stream: FrameStream; chain: Promise<void>; closed: boo
 
 export type Listener = Emulator & { printer: Printer };
 
-export function startPosnet(opts: { host: string; port: number; printer?: Printer }): Listener {
+export function startPosnet(opts: { host: string; port: number; printer?: Printer; timeScale?: number }): Listener {
 	const host = opts.host;
 	const printer = opts.printer ?? new Printer(() => new Date(), { host, port: 0 });
+	if (opts.timeScale !== undefined) printer.edocTimeScale = opts.timeScale;
 	let nextConn = 1;
 
 	const tcp = Bun.listen<Conn>({
@@ -30,6 +31,7 @@ export function startPosnet(opts: { host: string; port: number; printer?: Printe
 						if (item.kind === 'frame') {
 							const reply = printer.handle(item.content, conn.id);
 							if (reply.delayMs) await Bun.sleep(reply.delayMs);
+							if (reply.settleHa) printer.finishSend(reply.settleHa);
 							if (conn.closed) return;
 							if (reply.frame) socket.write(reply.frame);
 							if (reply.close) socket.terminate();

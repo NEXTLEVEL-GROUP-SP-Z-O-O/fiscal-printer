@@ -13,11 +13,24 @@ export type Line = { name: string; vat: string; qty: string; price: number; disc
 /** Klucze `payments_array_item_obj` bez `currency` (waluty obcej sterownik nie obsługuje). */
 export const PAYMENT_KINDS = ['cash', 'card', 'cheque', 'coupon', 'other', 'credit', 'account', 'transfer', 'mobile', 'voucher'] as const;
 export type Payment = { kind: (typeof PAYMENT_KINDS)[number]; amount: number; name?: string };
-/** Paragon. [nip] — NIP nabywcy, 10 cyfr (`buyer.nip`). */
-export type Receipt = { lines: Line[]; payments: Payment[]; nip?: string };
+/** Tryby wysyłki e-dokumentu (`e_document_obj.print_send_mode`, noviapi.json). */
+export const PRINT_SEND_MODES = ['print_no_send', 'no_print_send_later', 'print_send_later', 'always_print_and_send_later'] as const;
+export type PrintSendMode = (typeof PRINT_SEND_MODES)[number];
+/**
+ * E-paragon (`buyer.e_document`). [transactionId] — identyfikator klienta, 1–100 znaków (przy `MF` same cyfry).
+ * [mode] domyślnie `print_no_send`: przy nieudanej wysyłce drukarka drukuje papier i niczego nie odkłada na później
+ * — jedyny tryb, w którym klient nigdy nie zostaje bez dokumentu. `no_print_send_later` wolno wybrać świadomie
+ * (e-paragon dojdzie później, papieru nie będzie). [protocol] domyślnie `NOVITUS` i jest wysyłany ZAWSZE: bez pola drukarka
+ * użyłaby protokołu z własnej konfiguracji (opis pola `protocol` w noviapi.json), a jawne pole to wybór projektu zamiast odczytu `?EPAR` przez `direct_io`.
+ */
+export type EDocumentRequest = { transactionId: string; mode?: PrintSendMode; protocol?: 'NOVITUS' | 'MF' };
+/** Paragon. [nip] — NIP nabywcy, 10 cyfr (`buyer.nip`). [eDocument] — e-paragon. */
+export type Receipt = { lines: Line[]; payments: Payment[]; nip?: string; eDocument?: EDocumentRequest };
 
+/** Los e-dokumentu: `sent` — serwer przyjął, `queued` — drukarka wyśle później, `none` — nie wysłany i nie będzie. */
+export type EDocumentOutcome = { status: string; paper: boolean; delivery: 'sent' | 'queued' | 'none' };
 export type Outcome =
-	| { result: 'printed'; jpkid: number | null }
+	| { result: 'printed'; jpkid: number | null; eDocument?: EDocumentOutcome }
 	| { result: 'not_printed'; reason: string }
 	| { result: 'manual'; reason: string };
 /** Rozstrzygnięcie rozkazu z poprzedniej próby (po awarii POS albo porzuconej sprzedaży). */
@@ -31,7 +44,7 @@ export type ReportOutcome = { result: 'accepted' } | { result: 'manual'; reason:
  * rozstrzygnięcia. [mayBeConfirmed] — wysłano PUT, którego odmowy nie widzieliśmy (zapis
  * PRZED wysłaniem). [before] — totalizery z odczytu tuż przed POST.
  */
-export type Saved = { id: string; saleId: string; mayBeConfirmed: boolean; before: string };
+export type Saved = { id: string; saleId: string; mayBeConfirmed: boolean; before: string; eDocument?: { mode: PrintSendMode } };
 export interface IdStore {
 	list(): Promise<Saved[]>;
 	save(entry: Saved): Promise<void>;
@@ -176,8 +189,19 @@ export function receiptBody(r: Receipt, rates: Map<string, string>): { body: str
 	const paid = r.payments.reduce((s, p) => s + p.amount, 0);
 	if (paid !== total) return { reason: `płatności ${zl(paid)} ≠ suma ${zl(total)}` };
 	if (r.nip !== undefined && !nipOk(r.nip)) return { reason: `NIP nabywcy ${r.nip}: 10 cyfr z poprawną sumą kontrolną` };
+	const e = r.eDocument;
+	if (e) {
+		if (!printable(e.transactionId, 100)) return { reason: 'e-paragon: transaction_id 1–100 znaków drukowalnych' };
+		if (e.protocol === 'MF' && !/^\d+$/.test(e.transactionId)) return { reason: 'e-paragon: przy protokole MF transaction_id to same cyfry (błąd 1522 drukarki)' };
+		if (e.mode !== undefined && !PRINT_SEND_MODES.includes(e.mode)) return { reason: `e-paragon: tryb ${e.mode}` };
+	}
 	const receipt: Record<string, unknown> = { items, payments, summary: { total: zl(total), pay_in: zl(total) } };
-	if (r.nip !== undefined) receipt.buyer = { nip: r.nip };
+	if (r.nip !== undefined || e) {
+		receipt.buyer = {
+			...(r.nip !== undefined ? { nip: r.nip } : {}),
+			...(e ? { e_document: { transaction_id: e.transactionId, print_send_mode: e.mode ?? 'print_no_send', protocol: e.protocol ?? 'NOVITUS' } } : {})
+		};
+	}
 	return { body: JSON.stringify({ receipt }) };
 }
 
@@ -247,7 +271,7 @@ export class NoviClient {
 			const post = await this.req('POST', '/api/v1/receipt', doc.body);
 			const id = post?.status === 201 ? post.json?.request?.id : undefined;
 			if (typeof id !== 'string' || id.length !== 32) return refuse(this.postRefusal(post));
-			const saved: Saved = { id, saleId, mayBeConfirmed: false, before: dev.totals };
+			const saved: Saved = { id, saleId, mayBeConfirmed: false, before: dev.totals, ...(receipt.eDocument ? { eDocument: { mode: receipt.eDocument.mode ?? 'print_no_send' } } : {}) };
 			await this.store.save(saved);
 			this.current = saved;
 			return { ok: true, previous };
@@ -328,6 +352,29 @@ export class NoviClient {
 		}
 	}
 
+	/**
+	 * Rozkaz z `buyer.e_document` zakończony DONE: status z `e_document` rozstrzyga, czy klient ma dokument.
+	 * Dokument (noviapi.json) podaje tylko `not_printed_and_sent` z kodem 0; pozostałe statusy z listy `status`
+	 * czytamy po nazwach. Sprzeczność z trybem (np. brak papieru w `always_print_and_send_later`) i każdy
+	 * nieznany status to „ręcznie”.
+	 */
+	private judgeEDocument(mode: PrintSendMode, status: unknown, jpkid: number | null): Outcome {
+		const known: Record<string, { paper: boolean; delivery: EDocumentOutcome['delivery'] }> = {
+			printed: { paper: true, delivery: 'none' },
+			printed_and_sent: { paper: true, delivery: 'sent' },
+			printed_and_added_to_db: { paper: true, delivery: 'queued' },
+			printed_and_invalid_kid: { paper: true, delivery: 'none' },
+			not_printed_and_sent: { paper: false, delivery: 'sent' },
+			not_printed_and_added_to_db: { paper: false, delivery: 'queued' }
+		};
+		const k = typeof status === 'string' ? known[status] : undefined;
+		if (!k) return { result: 'manual', reason: `DONE, ale e_document ${status === undefined ? 'nie wrócił' : String(status)} — nieznany wynik e-paragonu` };
+		if (mode === 'always_print_and_send_later' && !k.paper) return { result: 'manual', reason: `DONE, ale e_document ${status} przy trybie ${mode} — bez wydruku` };
+		// Odłożona wysyłka bez papieru to zgoda na „dojdzie później” — wolno ją przyjąć tylko, gdy sterownik sam tego chciał.
+		if (!k.paper && k.delivery === 'queued' && mode !== 'no_print_send_later') return { result: 'manual', reason: `DONE, ale e_document ${status} przy trybie ${mode} — klient bez dokumentu` };
+		return { result: 'printed', jpkid, eDocument: { status: String(status), ...k } };
+	}
+
 	/** Wynik rozkazu z odpowiedzi GET; stan nierozstrzygnięty zostaje w magazynie. */
 	private async judge(s: Saved, r: Reply | null): Promise<Outcome> {
 		if (r?.status === 404) {
@@ -337,8 +384,10 @@ export class NoviClient {
 		if (!req) return { result: 'manual', reason: `brak odczytu stanu (${this.describe(r)}); id zapamiętane` };
 		if (req.status === 'DONE') {
 			const e = req.e_document?.status;
+			const jpkid = Number.isInteger(req.jpkid) ? req.jpkid : null;
+			if (s.eDocument) return this.finish(s, this.judgeEDocument(s.eDocument.mode, e, jpkid));
 			if (e !== undefined && !String(e).startsWith('printed')) return this.finish(s, { result: 'manual', reason: `DONE, ale e_document ${e} — bez wydruku` });
-			return this.finish(s, { result: 'printed', jpkid: Number.isInteger(req.jpkid) ? req.jpkid : null });
+			return this.finish(s, { result: 'printed', jpkid });
 		}
 		if (req.status === 'ERROR') {
 			const err = `ERROR ${req.error?.code ?? '?'} ${req.error?.description ?? ''}`.trim();

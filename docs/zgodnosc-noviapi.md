@@ -29,6 +29,11 @@ Statusy:
   mówi co innego niż dokument.
 - **DOKUMENT MILCZY** — dokument tego nie rozstrzyga, więc sterownik nie może na tym polegać.
 
+Przy e-paragonie (§ „e-paragon”) DOKUMENT MILCZY ma dwa rodzaje ustawień symulatora: **wybór domyślny = wariant gorszy** (`edocSendDelaySeconds`
+= 30 s przy serwerze bez odpowiedzi, przy osiągalnym najwyżej 2 s) i **awaria na przełączniku, domyślnie wyłączona** (`edocServiceOff`,
+`edocServerDown`, `edocBadId`, `edocIdError`); do tego **ustawienie drukarki** (`edocDefaultProtocol`: konfiguracja, której sterownik nie czyta —
+S8 i klient referencyjny przechodzą dla obu wartości).
+
 Sterownika NoviAPI w Front Desku jeszcze nie ma: `grep -rliE "noviapi|api/v1/receipt"
 apps/frontdesk/lib` daje rc 1 przy pustym stderr, a kontrola pozytywna (`posnet`) trafia. Oceniam
 więc specyfikację sterownika z `docs/noviapi.md` i klienta odniesienia `src/noviapi/scenario-client.ts`.
@@ -125,7 +130,7 @@ Każdy obiekt ma `additionalProperties: false`. Kwoty, ceny i ilości to **napis
 | `summary.change` | „wartość reszty w walucie lokalnej” | nie | `summary_obj.change` | ZGODNE. Reszta z karty, `change` ≠ `pay_in − do zapłaty`: **DOKUMENT MILCZY** |
 | `summary.discount_markup` | jak w pozycji | nie | `summary_obj` | DOKUMENT MILCZY (podział na stawki). Nie używać |
 | `buyer.nip` | napis 1..16, „do wydrukowania na paragonie”; przykład `PL123-123-12-12` | nie | `buyer_obj.nip` | ZGODNE. Format (prefiks, kreski, suma kontrolna) i reakcja na zły NIP (PDF: 1098): **DOKUMENT MILCZY**. Wysyłać 10 cyfr po sprawdzeniu sumy |
-| `buyer.e_document` | `transaction_id` 1..100; `protocol` NOVITUS/MF; `print_send_mode` | — | `e_document_obj` | ZGODNE. Nie używać: `no_print_send_later` daje DONE bez wydruku (przykład `done`: `not_printed_and_sent`) |
+| `buyer.e_document` | `transaction_id` 1..100; `protocol` NOVITUS/MF; `print_send_mode` | — | `e_document_obj` | ZGODNE. Od TO-2019 emulowane i obsługiwane przez klienta referencyjnego (§9); bez żądania e-dokumentu odpowiedź `not_printed…` nadal daje „ręcznie” (S15) |
 | `system_info` | `cashier_name` 1..32, `cash_number` 1..8, `system_number {print_as text/barcode/qrcode, value 1..512}`, `qr_code {qr_type 0/1, value 1..271}` | nie | `system_info_obj` | ZGODNE |
 | `device_control` | `open_drawer`, `feed_after_printout`, `paper_cut none/full/part`, `send_to_activity_monitor` (tylko D21) | nie | `device_control_obj` | ZGODNE |
 | `printout_lines` | część niefiskalna | nie | `printout_lines_array` | nie używać |
@@ -349,3 +354,28 @@ Raport miesięczny `#o`: DONE → „przyjęty”, ERROR → „ręcznie”. Baj
 Zostaje do potwierdzenia na urządzeniu (dokument nie rozstrzyga): odpowiedź `23#s` w `direct_io`,
 zachowanie przy mniej niż 7 stawkach, czy raport dobowy z NoviAPI kasuje STORED, los kolejki po
 restarcie zasilania.
+
+## 9. E-dokument (`buyer.e_document`) — macierz funkcja → miejsce w dokumencie → stan symulatora
+
+Dopisane w zleceniu TO-2019. Źródło: `specs/noviapi.json` (własne opisy, bez cytatów): `e_document_obj`, `definitions-e_document_obj`,
+przykłady `e_receipt` (żądanie) i `done` (odpowiedź); kody 1504 i 1521–1526 z tabeli błędów protokołu klasycznego (novitus-113-online.pdf
+s. 299–300, `@EPAR` s. 58–62, tryby przy zamknięciu `@e` s. 116) — to kontekst, nie część NoviAPI. Testy: `src/noviapi/edoc.test.ts`,
+`src/noviapi/reference-client.test.ts` (sekcja e-paragon), scenariusze wspólne S8.
+
+| Funkcja | Pole / miejsce | Symulator | Status |
+|---|---|---|---|
+| identyfikator klienta | `buyer.e_document.transaction_id` 1..100 znaków, wymagane | brak → 400, 101 znaków → 400 | ZGODNE |
+| protokół | `protocol` NOVITUS / MF; brak pola = domyślny protokół z konfiguracji drukarki | inna wartość → 400; efektywny protokół = pole albo `edocDefaultProtocol` (domyślnie NOVITUS, do przestawienia na MF); przy MF nie-liczba → ERROR 1522 | ZGODNE (pole i reguła „brak = konfiguracja”); wartość konfiguracji drukarki i 1522 w NoviAPI — DOKUMENT MILCZY (kod z tabeli klasycznej). **Wymóg dla sterownika:** wysyłać `protocol` jawnie w każdym e-paragonie — bez pola drukarka skonfigurowana na MF odrzuca ID z liter błędem 1522, a konfiguracji sterownik nie odczyta. Klient referencyjny i S8 wysyłają `protocol` zawsze i przechodzą dla `edocDefaultProtocol` NOVITUS oraz MF |
+| błędy 1521 / 1523 | długość / suma kontrolna ID transakcji | **awaria na przełączniku, domyślnie wyłączona:** `edocIdError` (rozkaz kończy się ERROR, nic się nie drukuje) | DOKUMENT MILCZY (kody są w przykładzie `error` i w tabeli klasycznej, bez warunku) |
+| czas oczekiwania na serwer | odpowiedź `?EPAR`: maksimum 30 s (s. 63–64); programowanie `@EPAR` (s. 62) maksimum nie podaje | **wybór domyślny = wariant gorszy:** `edocSendDelaySeconds` = 30 s — rozkaz z e-dokumentem w `PENDING` przy serwerze bez odpowiedzi, przy osiągalnym najwyżej 2 s, wyłączona usługa 0 | DOKUMENT MILCZY dla NoviAPI (czas z protokołu klasycznego; czas przy serwerze osiągalnym to wybór) |
+| tryb wysyłki | `print_send_mode`: `print_no_send`, `no_print_send_later`, `print_send_later`, `always_print_and_send_later` | tabela w `docs/noviapi.md` | nazwy ZGODNE; ich skutki DOKUMENT MILCZY |
+| wynik w odpowiedzi | `request.e_document {code, status}` w GET przy DONE | zgodne ze schematem `get-2`; `code` 0 przy sukcesie (przykład `done`), 1 przy awarii (wybór) | status `not_printed_and_sent`+0 ZGODNE; reszta DOKUMENT MILCZY |
+| sześć statusów | `printed`, `printed_and_sent`, `printed_and_added_to_db`, `printed_and_invalid_kid`, `not_printed_and_sent`, `not_printed_and_added_to_db` | wszystkie osiągalne awariami | nazwy ZGODNE |
+| usługa wyłączona | brak odczytu stanu w NoviAPI | ERROR 1504, nic nie powstaje (wybór; kod z tabeli klasycznej) | DOKUMENT MILCZY |
+| serwer nieosiągalny / zły identyfikator | przełączniki strony | statusy `printed…`, `…added_to_db`, `…invalid_kid` | DOKUMENT MILCZY (mapowanie) |
+| wysyłka z kolejki później | przełącznik „ponów teraz” | wpis na taśmie się aktualizuje, status GET nie; odrzucenie ID po fakcie przy `no_print_send_later` — papier nie wychodzi | DOKUMENT MILCZY (także co z paragonem odrzuconym po fakcie) |
+| zerwanie po PUT | istniejąca awaria `dropAfterPut` | e-dokument wykonany raz; odczyt po powrocie zwraca status | — |
+| `transaction_id` w innych schematach | paragon/faktura 100, wydruk (`post-3`) 16 | stosowane 100 przy paragonie | ROZBIEŻNE w dokumencie |
+
+Klient referencyjny: `Receipt.eDocument`; wynik `Outcome.eDocument {status, paper, delivery}`; sprzeczność z trybem, brak `e_document`
+w odpowiedzi i nieznany status → „ręcznie”. Nieobsługiwane: konfiguracja usługi e-paragonu w drukarce.

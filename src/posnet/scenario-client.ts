@@ -1,6 +1,6 @@
 // Klient POSNET Online dla wspólnych scenariuszy (src/core/scenarios.test.ts).
 // Mówi z emulatorem przez gniazdo TCP, wyłącznie rozkazami z POT-I-DEV-37.
-import type { CreateRig, Item, Res, ScenarioClient } from '../core/scenario.ts';
+import type { CreateRig, Delivery, ESale, Item, Res, ScenarioClient } from '../core/scenario.ts';
 import { fmtDate } from '../core/tape.ts';
 import { Wire } from '../core/wire.ts';
 import { FrameStream, corruptCrc, encodeCp1250, showBytes, wrapFrame } from './protocol.ts';
@@ -31,12 +31,21 @@ const rate = (v: string) => (v === '101,00' ? '-' : v === '100,00' ? 'zw' : v.re
 export const createRig: CreateRig = async (start) => {
 	let t = start.getTime();
 	const printer = new Printer(() => new Date(t));
-	const tcp = startPosnet({ host: '127.0.0.1', port: 0, printer });
+	// Oczekiwanie na wysyłkę e-paragonu (domyślnie do tt = 30 s) skrócone 100×; stany (st0) bez zmian.
+	const tcp = startPosnet({ host: '127.0.0.1', port: 0, printer, timeScale: 0.01 });
 	let wire: Wire<string> | null = null;
 
 	const ask = async (text: string): Promise<string | null> => {
 		wire!.write(frame(text));
 		return (await wire!.take(1))?.[0] ?? null;
+	};
+
+	// Uchwyt rekordu z odpowiedzi `eparagonidznext` (s. 334) — klient czyta po nim stan z bufora.
+	let handle: number | null = null;
+	const deliveryOf = (reply: string | null): Delivery => {
+		const st = /\|st(\d)\|/.exec(reply ?? '')?.[1];
+		// s. 345–346: 1 wysłany, 2 błąd (drukarka ponowi), 3 niewysłany bez ponowień; 0/4 — jeszcze nic nie wiadomo
+		return st === '1' ? 'sent' : st === '2' ? 'pending' : st === '3' ? 'failed' : 'unknown';
 	};
 
 	const client: ScenarioClient = {
@@ -101,7 +110,32 @@ export const createRig: CreateRig = async (start) => {
 			const replies = await wire!.take(2);
 			return replies ? replies.map(result) : [{ ok: false, noReply: true }];
 		},
-		ping: async () => result(await ask('sprn|'))
+		ping: async () => result(await ask('sprn|')),
+		// POSNET nie ma wariantu „elektroniczny + papier” do wyboru: papier drukuje drukarka sama,
+		// gdy wysyłka się nie uda (docs/posnet.md) — `paperToo` jest tu bez znaczenia.
+		async eSale(total): Promise<ESale> {
+			const declared = await ask('eparagonidznext|id1234567890|');
+			const res = result(declared);
+			if (!res.ok) return { res, delivery: 'unknown' };
+			handle = Number(/\|ha(\d+)\|/.exec(declared ?? '')?.[1] ?? NaN);
+			for (const text of ['trinit|', 'trline|naMleko|vt0|pr349|il1|', `trend|to${total}|`]) {
+				const r = result(await ask(text));
+				if (!r.ok) return { res: r, delivery: 'unknown' };
+			}
+			return { res: { ok: true }, delivery: deliveryOf(await ask(`eparagonbufferget|hd${handle}|`)) };
+		},
+		// Po zerwaniu wysyłka może jeszcze trwać (st0, s. 345): sterownik czyta rekord ponownie, aż dostanie wynik; zegar emulatora stoi,
+		// więc czekanie to przesunięcie zegara (do tt = 30 s plus zapas).
+		async eLookup() {
+			for (let i = 0; i < 20; i++) {
+				const reply = await ask(`eparagonbufferget|hd${handle}|`);
+				if (!/\|st0\|/.test(reply ?? '')) return deliveryOf(reply);
+				t += 5_000;
+			}
+			return 'unknown';
+		},
+		// BOOL w odpowiedzi: dokument (s. 14) dopuszcza 1 t T Y y dla prawdy i 0 n N dla fałszu — czytamy każdą postać
+		eServiceOn: async () => /\|st[1tTyY]\|/.test((await ask('eparagonstatusget|')) ?? '')
 	};
 
 	return {
@@ -111,6 +145,8 @@ export const createRig: CreateRig = async (start) => {
 			else if (fault === 'dropAfterCommit') printer.setFaults({ dropAfterTrend: on });
 			else printer.setFaults({ delaySeconds: on ? 0.3 : 0 });
 		},
+		setEdocFault: (fault, on) => printer.setFaults({ [fault]: on }),
+		retryEdocs: () => void printer.retryEdocuments(),
 		tape: () => printer.tape,
 		totals: () => printer.totals,
 		setVat: (values) => printer.setVat(values),
@@ -125,6 +161,7 @@ export const createRig: CreateRig = async (start) => {
 			zeroDailyRepeat: '0382',
 			noPaper: '0050'
 		},
+		paperOnEdocFailure: 'POSNET s. 330, uwaga 5: nieudana wysyłka w czasie tt — paragon jest drukowany',
 		unsupported: {
 			discount: 'rabat w pozycji (trline rp/rw, s. 295) — emulator POSNET odmawia go kodem ?2063'
 		},

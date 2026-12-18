@@ -1,7 +1,7 @@
 // Klient ElzabSTX dla wspólnych scenariuszy (src/core/scenarios.test.ts). Każdy rozkaz dostaje
 // nowy command_id (p. s. 5: zalecane), jedna ramka na rozkaz.
 import { encodeText } from '../core/codepage.ts';
-import type { CreateRig, Item, Res, ScenarioClient } from '../core/scenario.ts';
+import type { CreateRig, Delivery, ESale, Item, Res, ScenarioClient } from '../core/scenario.ts';
 import { Wire } from '../core/wire.ts';
 import { ElzabStream, buildFrame, corruptCrc, formatPrice, lineValue, quantity } from './protocol.ts';
 import { Printer } from './printer.ts';
@@ -115,7 +115,36 @@ export const createRig: CreateRig = async (start) => {
 			const replies = await wire!.take(2);
 			return replies ? replies.map(result) : [{ ok: false, noReply: true }];
 		},
-		ping: () => run('SER')
+		ping: () => run('SER'),
+		// ELZAB (s. 57–58, 86–88): dane klienta LCD, LOR z Z (tylko elektroniczny) albo bez Z (też papier),
+		// los paragonu z YJR porównanego z numerem paragonu (SER) i dobą (RNR). Sprawdzenie YSS przed sprzedażą
+		// jest po stronie sterownika (src/elzab/reference-client.ts), scenariusz mierzy samą drukarkę.
+		async eSale(total, paperToo): Promise<ESale> {
+			const steps = [`LCD\x1dAA2\x1eBklient@example.invalid\x1eC0`, `LOR${paperToo ? '' : '\x1dZ1'}`];
+			for (const step of steps) {
+				const r = await run(step);
+				if (!r.ok) return { res: r, delivery: 'unknown' };
+			}
+			const res = await client.line({ name: 'Mleko', qty: '1', slot: 0, price: 349 });
+			if (!res.ok) return { res, delivery: 'unknown' };
+			const closed = await run(`LCL\x1dRA${formatPrice(total)}`);
+			return { res: closed, delivery: closed.ok ? await client.eLookup!() : 'unknown' };
+		},
+		async eLookup(): Promise<Delivery> {
+			const no = field(await ask('SER'), 'J');
+			const day = field(await ask('RNR'), 'A');
+			if (no === undefined || day === undefined) return 'unknown';
+			// s. 88 nie mówi, kiedy YJR się aktualizuje (emulator domyślnie po pierwszym odczycie) — jeden odczyt bez zmiany nie dowodzi porażki.
+			let last: string[] | undefined;
+			for (let i = 0; i < 4; i++) {
+				last = field(await ask('YJR\x1dA'), 'A')?.split('\x1e');
+				if (last && last[0].slice(1) === no && last[1]?.slice(1) === day) return 'sent';
+			}
+			return last ? 'failed' : 'unknown';
+		},
+		async eServiceOn() {
+			return field(await ask('YSS\x1dA1'), 'C') === '1';
+		}
 	};
 
 	return {
@@ -125,6 +154,7 @@ export const createRig: CreateRig = async (start) => {
 			else if (fault === 'dropAfterCommit') printer.setFaults({ dropAfterCommit: on });
 			else printer.setFaults({ delaySeconds: on ? 0.3 : 0 });
 		},
+		setEdocFault: (fault, on) => printer.setFaults({ [fault]: on }),
 		tape: () => printer.tape,
 		totals: () => printer.totals,
 		setVat: (values) => printer.setVat(values),

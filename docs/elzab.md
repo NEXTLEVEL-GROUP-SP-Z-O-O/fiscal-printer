@@ -167,4 +167,97 @@ Ustawienia `clientMode` i `encryption` zmieniają tylko odpowiedź `YiR` — emu
 - Długość linii: MERA w wersji ONLINE_ver_2 to jednocześnie MERA+ (42) i ONLINE (64) — stąd
   odczyt `XHR|n`, nie stała.
 - Pola `LOR`, `LIT`, `LDS` różnią się między modelami (s. 57, 60–61, 66), ONLINE_ver_2 dodaje
-  pola (s. 151) — sterownik używa tylko pól z tabeli wyżej, po deskryptorach.
+  pola (s. 151) — sterownik używa tylko pól z tabeli wyżej, po deskryptorach. Pola `Z` i `Y` w `LOR` dotyczą tylko ONLINE_ver_2
+  i nowszych oraz DF6/INFIS (s. 57–58) — patrz „E-paragon” niżej.
+
+## E-paragon (eReceipt) — `LCD` s. 86–87, `LOR` Z i Y s. 57–58, `dER` s. 87, `YJR` s. 88, `YSS` s. 141
+
+Tylko ONLINE_ver_2 i nowsze (oraz DF6/INFIS): sterownik sprawdza to odczytem `YSS|A1` (nieznany rozkaz = starsza drukarka). Emulacja:
+`src/elzab/printer.ts` (`LCD`, `LOR`, `YSS`, `YJR`, `dER`, `edocPlan`), testy bajtowe `src/elzab/edoc.test.ts` (ramki z CRC-16/ARC liczonym
+poza emulatorem), klient `src/elzab/reference-client.ts` (`Receipt.ereceipt`).
+
+| Rozkaz | Strona | Emulator |
+|---|---|---|
+| `LCD` — dana klienta: `A` typ 1–6 (telefon, e-mail, kod klienta, kod klienta 2/hub, kod sieci, inne; s. 42–43), `B` wartość (telefon do 20 znaków, reszta do 200), `C` bit druku | 86–87 | jedna lub wiele danych w ramce; ponowny typ nadpisuje, pusta wartość kasuje; wymaga wszystkich trzech pól; błąd jednej danej odrzuca całość; przed `LOR` i przy otwartym paragonie |
+| `LOR` + `Z`1 | 57–58 | paragon tylko elektroniczny — papier nie wychodzi; liczniki, `SER`, `YJR` jak przy zwykłym paragonie; treść na taśmie e-dokumentu |
+| `LOR` bez `Z` | 57–58 | postać elektroniczna i papier |
+| `LOR` + `Y`1 | 57–58 | na papierze `[KOD QR]` i link; link czyta `dER` |
+| `dER` (bez pól = ostatni paragon; `A` numer + `B` doba) | 87 | zwraca link, tylko gdy kod QR wydrukowano; inaczej błąd 466 |
+| `YJR` (pole `A` bez wartości) | 88 | `A<numer paragonu>`+RS+`B<doba>` ostatniego paragonu przesłanego do Serwera Producenta; zera, gdy nic nie przesłano |
+| `YSS` (`A` 1 lub 2) | 141 | usługa 1 „eReceipt” stan 0/1 (awaria „usługa wyłączona” = 0); usługa 2 „extendedQR” zawsze 0 |
+| `dJR` (JWS) | 87 | poza zakresem — błąd 1 (nieznany rozkaz); `LQR` (s. 165) też |
+
+### Co emulator robi z paragonem (wybory — dokument milczy)
+
+- Które paragony Serwer Producenta przyjmuje, rozstrzyga serwer (s. 88: np. tylko z NIP). Domyślnie emulator przyjmuje **wszystkie**,
+  także zwykły paragon bez danych klienta i `Z1` bez danych (przełącznik „serwer przyjmuje wszystkie paragony”, `edocServerAcceptsAll`) —
+  wariant gorszy dla sterownika: przesunięcie `YJR` nie dowodzi, że klient dostał e-dokument. Po wyłączeniu przełącznika `YJR` przesuwa
+  tylko paragon z danymi klienta (wtedy `Z1` bez danych: papieru brak i nic nie wysłano).
+- `YJR` zmienia się nie w chwili `LCL`, lecz po pierwszym odczycie (`edocYjrLagReads` = 1, wariant gorszy; 0 = natychmiast, do 10): pierwszy
+  odczyt po paragonie zwraca stary stan, następny nowy. Dokument nie podaje, kiedy `YJR` się aktualizuje, więc brak zmiany w jednym odczycie
+  niczego nie dowodzi.
+- Awarie (usługa wyłączona, serwer nieosiągalny, serwer odrzuca dane): paragon zostaje zamknięty (`LCL` kończy się bez błędu),
+  `YJR` się **nie** zmienia, a przy `Z1` papier **nie** wychodzi — samo przyjęcie `LCL` nie dowodzi, że klient ma dokument.
+  Bez `Z` papier wychodzi zawsze.
+- Dane klienta (`LCD`) trwają po zamknięciu i po anulowaniu paragonu, aż zostaną skasowane pustą wartością (wariant gorszy dla
+  sterownika: kolejny klient dostałby cudzy e-paragon). Reset drukarki je czyści.
+- Brak papieru przy `Z1` nadal anuluje paragon (710) — reguła drukarek online (online s. 1) nie ma wyjątku dla „tylko elektronicznie”.
+- Link z kodu QR powstaje przy włączonej usłudze, także gdy serwer jest nieosiągalny; format linku jest własny
+  (`https://ereceipt.emulator.invalid/r/<doba>-<numer>`).
+- Dane z bitem druku 1 są drukowane na końcu paragonu z napisem według typu (s. 43) w jednej linii z wartością.
+- Przełączniki strony: „E-paragon: usługa wyłączona”, „…serwer nieosiągalny”, „…serwer odrzuca identyfikator klienta”. Bufora zaległych
+  e-dokumentów w ELZAB nie ma, więc akcji „ponów” brak.
+
+### Przełączniki scenariuszy ELZAB (strona drukarki; z kodu `printer.setFaults({...})`)
+
+| Nazwa | Wartości | Domyślnie | Skutek |
+|---|---|---|---|
+| `edocServerAcceptsAll` | tak / nie | **tak** | Serwer Producenta przyjmuje każdy paragon (także bez danych klienta) → `YJR` się przesuwa; nie = tylko paragon z danymi klienta |
+| `edocYjrLagReads` | liczba 0–10 | **1** | Tyle pierwszych odczytów `YJR` po sprzedaży zwraca stary stan; 0 = aktualizacja natychmiast przy `LCL`. Poprzednie, jeszcze niewidoczne przesunięcie ujawnia się przy następnej sprzedaży |
+| `edocServiceOff`, `edocServerDown`, `edocBadId` | tak / nie | nie | awarie wspólne z POSNET i NoviAPI (usługa wyłączona, serwer nieosiągalny, serwer odrzuca dane) |
+
+Oba nowe przełączniki to „ustawienia” (grupa `setting`): przycisk „Wyłącz awarie” ich nie zmienia. Włączenie na stronie: pole formularza o tej
+nazwie; w teście: `printer.setFaults({ edocYjrLagReads: 0 })`.
+
+### Sterownik (klient referencyjny)
+
+`check` odczytuje `YSS|A1` — stan inny niż 1 to odmowa przed pobraniem pieniędzy.
+
+**Wymóg twardy dla sterownika (S12):** przed KAŻDĄ sprzedażą — także zwykłym paragonem bez e-paragonu — i po anulowaniu paragonu wysyłamy
+`LCD` kasujący wszystkie typy 1–6 (pusta wartość kasuje, s. 86). Dokument nie mówi, kiedy drukarka zapomina dane klienta; w emulatorze
+trwają po paragonie. Bez kasowania zwykły paragon po e-paragonie niósłby e-mail poprzedniego klienta na papierze, a drukarka utworzyłaby
+drugi e-dokument na jego adres (zmierzone na gnieździe, audyt TO-2019). Wyjątek: drukarka sprzed ONLINE_ver_2 odpowiada na `LCD` błędem 1
+(nieznany rozkaz) i nie ma gdzie trzymać danych klienta — przy zwykłym paragonie to nie przeszkoda, przy e-paragonie to odmowa.
+
+Przed paragonem klient wysyła jeden `LCD`, który ustawia dane tej sprzedaży (albo nic, gdy to zwykły paragon) i kasuje wszystkie pozostałe
+typy. Po zamknięciu czyta `YJR` do `yjrReads` razy (domyślnie 4, co 500 ms) i porównuje z (`SER`, doba): `delivered: true`, gdy któryś odczyt
+wskazuje ten paragon; `false` znaczy „po tylu odczytach niepotwierdzony”, nie „na pewno niewysłany”. Wynik:
+`printed` z `ereceipt {delivered, paper}`; `Z1` bez dostarczenia → „ręcznie” (paragon w pamięci, klient bez dokumentu); bez `Z` i bez
+dostarczenia → `printed` z `delivered: false` (papier jest, e-paragon nie).
+
+### Niejednoznaczności ELZAB istotne dla sterownika
+
+1. Czy e-paragon wymaga wcześniejszej konfiguracji (usługa włączona w menu, umowa z operatorem) — dokument mówi tylko, że stan usługi
+   odczytuje się `YSS`. Sterownik nie może włączyć jej z komputera (nie ma takiego rozkazu w zakresie).
+2. Co drukarka robi z paragonem bez danych klienta i co z `Z1` bez danych — dokument milczy.
+3. Co się dzieje z `Z1`, gdy usługa jest wyłączona albo serwer nieosiągalny: nie wiadomo, czy drukarka wydrukuje papier, odmówi
+   zamknięcia, czy zostawi paragon bez dokumentu (emulator: bez papieru, bez błędu).
+4. Czy `YJR` aktualizuje się przy paragonach bez danych klienta i kiedy (po wysłaniu — dokument nie podaje opóźnienia). s. 88 mówi, że o
+   przyjęciu paragonów decyduje Serwer Producenta, więc także paragon bez danych klienta może przesunąć `YJR`; emulator robi to domyślnie.
+5. Czas życia danych `LCD` po zamknięciu paragonu.
+6. Format linku z `dER`, kod błędu dla paragonu bez kodu QR (emulator: 466, kod opisany w dokumencie jako brak ostatniego paragonu,
+   błędy s. 3) i kody 721 (błąd tworzenia kodu QR) oraz 11502 (błąd gniazda), które emulator nie zwraca.
+7. Czy dla zapytania `YSS` drukarka starsza niż ONLINE_ver_2 zwraca błąd 1 (nieznany rozkaz), czy inny kod.
+8. Kod klienta aplikacji MF (typ 3 albo 4, s. 87) jest rozpoznawany po długości i sumie kontrolnej — dokument nie podaje długości ani algorytmu
+   sumy, więc emulator niczego nie waliduje (zły kod przechodzi jak każdy tekst do 200 znaków); sterownik nie może z przyjęcia `LCD` wnosić,
+   że kod jest poprawny, i sam musi go sprawdzić po stronie aplikacji.
+9. Kiedy drukarka zapomina dane klienta (po paragonie, po anulowaniu, po restarcie) — dokument milczy; dlatego wymóg twardy wyżej.
+
+### E-mail i link (ustalenia audytu TO-2019)
+
+- **E-mail jako odbiorca:** typ danej klienta 2 = e-mail, do 200 znaków (s. 42–43, 86); w jednej ramce można podać np. telefon i e-mail
+  (s. 86). Drukarka przesyła e-paragon do Serwera Producenta, a dalej przekazuje go odbiorcy lub operator (s. 87–88); dokument nie mówi, kto
+  wysyła samą wiadomość — z opisu wynika serwer, nie drukarka i nie Ministerstwo. Kod klienta z aplikacji MF idzie typem 3 albo 4 (s. 87).
+- **Link:** `dER` zwraca link tekstowy do 300 znaków (s. 87, s. 30), ale tylko dla paragonu, na którym **wydrukowano kod QR** (`LOR` z `Y`1 i papier).
+  Przy `Z`1 (bez papieru) linku nie ma — dokument mówi to wprost. `dJR` (dane JWS paragonu, s. 87) nie jest emulowane.
+
